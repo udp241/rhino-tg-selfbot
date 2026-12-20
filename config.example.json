@@ -1,0 +1,10 @@
+{
+  "api_id": 0,
+  "api_hash": "your_api_hash_here",
+  "phone": "",
+  "session_name": "rhino_tg",
+  "prefix": "$",
+  "openweather_key": "",
+  "bitly_key": "",
+  "cuttly_key": ""
+}
