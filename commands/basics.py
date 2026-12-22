@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+from utils.branding import CYAN_DIM, GREEN, GREY, RESET, WHITE, info, success
+from utils.tg import display_name, entity_kind, peer_id_of, resolve_entity, send_text
+
+from .context import Ctx
+from .helptext import format_help, print_help
+from .registry import Command, register
+
+
+async def cmd_help(ctx: Ctx, args: list[str]) -> None:
+    category = args[0] if args else None
+    if ctx.source == "cli":
+        print_help(category)
+        return
+    prefix = ctx.config.get("prefix", "$")
+    await ctx.send(ctx.chat_id, format_help(category, prefix=prefix))
+
+
+async def cmd_chats(ctx: Ctx, args: list[str]) -> None:
+    if ctx.client is None:
+        raise RuntimeError("client is not connected")
+    limit = 50
+    if args and args[0].isdigit():
+        limit = max(1, min(int(args[0]), 200))
+    rows = []
+    async for dialog in ctx.client.iter_dialogs(limit=limit):
+        kind = entity_kind(dialog.entity)
+        mark = "*" if ctx.chat_id and dialog.id == ctx.chat_id else " "
+        line = f"{mark} {dialog.id:>16}  [{kind:<10}]  {dialog.name}"
+        rows.append(line)
+        if ctx.source == "cli":
+            star = f"{GREEN}*{RESET}" if mark == "*" else " "
+            print(f"  {star} {GREY}{dialog.id}{RESET}  {CYAN_DIM}[{kind}]{RESET}  {dialog.name}")
+    if ctx.source == "cli":
+        info(f"{len(rows)} dialog(s)")
+    else:
+        body = "dialogs:\n" + "\n".join(rows[:40])
+        await ctx.send(ctx.chat_id, body)
+
+
+async def cmd_enter(ctx: Ctx, args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: enter <chat_id>")
+    ref = args[0]
+    entity = await resolve_entity(ctx.client, int(ref) if ref.lstrip("-").isdigit() else ref)
+    cid = peer_id_of(entity)
+    ctx.handler.current_chat_id = cid
+    ctx.handler.current_chat_name = display_name(entity)
+    ctx.chat_id = cid
+    success(f"entered: {WHITE}{display_name(entity)}{RESET} {GREY}({cid}){RESET}")
+
+
+async def cmd_leave(ctx: Ctx, args: list[str]) -> None:
+    ctx.handler.current_chat_id = None
+    ctx.handler.current_chat_name = None
+    info("cleared current chat")
+
+
+async def cmd_watch(ctx: Ctx, args: list[str]) -> None:
+    ref, _ = ctx.take_chat(args)
+    if ref is None:
+        raise ValueError("usage: watch <chat_id>")
+    entity = await resolve_entity(ctx.client, ref)
+    cid = peer_id_of(entity)
+    ctx.handler.watch_chat_id = cid
+    success(f"watching {display_name(entity)} ({cid})")
+
+
+async def cmd_unwatch(ctx: Ctx, args: list[str]) -> None:
+    ctx.handler.watch_chat_id = None
+    info("stopped watching")
+
+
+async def cmd_qs(ctx: Ctx, args: list[str]) -> None:
+    chat_ref, rest = ctx.take_chat(args)
+    if chat_ref is None or not rest:
+        raise ValueError("usage: qs <chat_id> <msg...>")
+    text = " ".join(rest)
+    entity = await resolve_entity(ctx.client, chat_ref)
+    await send_text(ctx.client, entity, text)
+    success(f"sent to {display_name(entity)}")
+
+
+async def cmd_exit(ctx: Ctx, args: list[str]) -> None:
+    info("shutting down...")
+    if ctx.client is not None:
+        await ctx.client.disconnect()
+
+
+def _reg():
+    register(Command("help", cmd_help, "basics", "help [category]", "command list", aliases=("h", "?")))
+    register(Command("chats", cmd_chats, "basics", "chats [limit]", "list dialogs with ids/types", aliases=("c",), cli_only=False))
+    register(Command("enter", cmd_enter, "basics", "enter <chat_id>", "select a current chat", aliases=("e",), cli_only=True))
+    register(Command("leave", cmd_leave, "basics", "leave", "clear selected chat", cli_only=True))
+    register(Command("watch", cmd_watch, "basics", "watch <chat_id>", "live-print incoming messages", aliases=("w",), needs_chat=True, cli_only=True))
+    register(Command("unwatch", cmd_unwatch, "basics", "unwatch", "stop watching", cli_only=True))
+    register(Command("qs", cmd_qs, "basics", "qs <chat_id> <msg...>", "quick-send to a chat", needs_chat=True))
+    register(Command("exit", cmd_exit, "basics", "exit", "quit", aliases=("quit", "q"), cli_only=True))
+
+
+_reg()
