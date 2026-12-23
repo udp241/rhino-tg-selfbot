@@ -1,0 +1,326 @@
+from __future__ import annotations
+
+import re
+import time
+
+from utils.branding import info, success
+from utils.db import db
+from utils.flood import call_with_flood_wait, pace
+from utils.parse import fmt_remaining, parse_duration
+from utils.paths import EXPORTS_DIR
+from utils.tg import display_name, peer_id_of, resolve_entity, send_text
+
+from .context import Ctx
+from .registry import Command, register
+from .resolve import resolve_user, user_label
+
+_TAG_RE = re.compile(r"#([\w-]+)")
+_TG_LINK = re.compile(
+    r"(?:https?://)?t\.me/(?:c/(?P<cid>\d+)|(?P<user>[A-Za-z][\w\d_]{3,}))/(?P<mid>\d+)"
+)
+
+
+async def cmd_note(ctx: Ctx, args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: note <add|list|search|del> ...")
+    sub, *rest = args
+    if sub == "add":
+        if not rest:
+            raise ValueError("usage: note add <text>")
+        text = " ".join(rest)
+        tags = ",".join(sorted(set(_TAG_RE.findall(text))))
+        conn = db()
+        cur = conn.execute(
+            "INSERT INTO notes(content, tags, created_at) VALUES (?, ?, ?)",
+            (text, tags, int(time.time())),
+        )
+        conn.commit()
+        msg = f"saved note #{cur.lastrowid}" + (f" [{tags}]" if tags else "")
+        await ctx.out(msg)
+        return
+    if sub == "list":
+        if rest:
+            tag = rest[0].lstrip("#")
+            rows = db().execute(
+                "SELECT id, content, tags FROM notes WHERE tags LIKE ? ORDER BY id DESC",
+                (f"%{tag}%",),
+            ).fetchall()
+        else:
+            rows = db().execute("SELECT id, content, tags FROM notes ORDER BY id DESC").fetchall()
+        if not rows:
+            await ctx.out("(no notes)")
+            return
+        lines = []
+        for r in rows:
+            tag_str = f" [{r['tags']}]" if r["tags"] else ""
+            lines.append(f"#{r['id']}{tag_str}  {r['content']}")
+        await ctx.out("\n".join(lines))
+        return
+    if sub == "search":
+        if not rest:
+            raise ValueError("usage: note search <query>")
+        q = " ".join(rest)
+        rows = db().execute(
+            "SELECT id, content FROM notes WHERE content LIKE ? ORDER BY id DESC",
+            (f"%{q}%",),
+        ).fetchall()
+        await ctx.out("\n".join(f"#{r['id']}  {r['content']}" for r in rows) or "(no matches)")
+        return
+    if sub in {"del", "delete", "rm"}:
+        if not rest:
+            raise ValueError("usage: note del <id>")
+        nid = int(rest[0])
+        conn = db()
+        conn.execute("DELETE FROM notes WHERE id=?", (nid,))
+        conn.commit()
+        await ctx.out(f"deleted note #{nid}")
+        return
+    raise ValueError(f"unknown note subcommand: {sub}")
+
+
+async def cmd_bm(ctx: Ctx, args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: bm <add|list|del> ...")
+    sub, *rest = args
+    if sub == "add":
+        msg = None
+        jump = ""
+        if rest:
+            m = _TG_LINK.search(rest[0])
+            if not m:
+                raise ValueError("pass a t.me message link, or reply to a message and run bm add")
+            mid = int(m.group("mid"))
+            if m.group("cid"):
+                chat_ref = int(f"-100{m.group('cid')}")
+            else:
+                chat_ref = m.group("user")
+            entity = await resolve_entity(ctx.client, chat_ref)
+            got = await ctx.client.get_messages(entity, ids=mid)
+            msg = got
+            jump = rest[0]
+        else:
+            msg = await ctx.reply_message()
+            if msg is None:
+                raise ValueError("reply to a message or pass a t.me link")
+            chat = await msg.get_chat()
+            uname = getattr(chat, "username", None)
+            if uname:
+                jump = f"https://t.me/{uname}/{msg.id}"
+            else:
+                jump = f"chat:{peer_id_of(chat)}/{msg.id}"
+        if msg is None:
+            raise RuntimeError("could not fetch that message")
+        chat = await msg.get_chat()
+        sender = await msg.get_sender()
+        conn = db()
+        cur = conn.execute(
+            "INSERT INTO bookmarks(jump_url, content, author, chat_name, chat_id, message_id, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                jump,
+                msg.message or "",
+                display_name(sender) if sender else str(msg.sender_id),
+                display_name(chat) if chat else "",
+                peer_id_of(chat) if chat else None,
+                msg.id,
+                int(time.time()),
+            ),
+        )
+        conn.commit()
+        await ctx.out(f"bookmark #{cur.lastrowid}")
+        return
+    if sub == "list":
+        rows = db().execute(
+            "SELECT id, jump_url, content, author, chat_name FROM bookmarks ORDER BY id DESC"
+        ).fetchall()
+        if not rows:
+            await ctx.out("(no bookmarks)")
+            return
+        lines = []
+        for r in rows:
+            preview = (r["content"] or "")[:80]
+            lines.append(f"#{r['id']}  [{r['chat_name']}] {r['author']}: {preview}")
+            lines.append(f"      {r['jump_url']}")
+        await ctx.out("\n".join(lines))
+        return
+    if sub in {"del", "delete", "rm"}:
+        if not rest:
+            raise ValueError("usage: bm del <id>")
+        bid = int(rest[0])
+        conn = db()
+        conn.execute("DELETE FROM bookmarks WHERE id=?", (bid,))
+        conn.commit()
+        await ctx.out(f"deleted bookmark #{bid}")
+        return
+    raise ValueError(f"unknown bm subcommand: {sub}")
+
+
+async def cmd_remind(ctx: Ctx, args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: remind <duration> <text>  |  remind list  |  remind del <id>")
+    if args[0] in {"list", "ls"}:
+        await cmd_reminders(ctx, [])
+        return
+    if args[0] in {"del", "delete", "rm"}:
+        if len(args) < 2:
+            raise ValueError("usage: remind del <id>")
+        rid = int(args[1])
+        conn = db()
+        conn.execute("DELETE FROM reminders WHERE id=?", (rid,))
+        conn.commit()
+        await ctx.out(f"deleted reminder #{rid}")
+        return
+    duration_s = parse_duration(args[0])
+    text = " ".join(args[1:])
+    if not text:
+        raise ValueError("usage: remind <duration> <text>")
+    due = int(time.time()) + duration_s
+    conn = db()
+    cur = conn.execute(
+        "INSERT INTO reminders(text, due_at, chat_id, created_at, fired) VALUES (?, ?, ?, ?, 0)",
+        (text, due, ctx.chat_id, int(time.time())),
+    )
+    conn.commit()
+    await ctx.out(f"reminder #{cur.lastrowid} set for {fmt_remaining(duration_s)} from now")
+
+
+async def cmd_reminders(ctx: Ctx, args: list[str]) -> None:
+    rows = db().execute(
+        "SELECT id, text, due_at FROM reminders WHERE fired=0 ORDER BY due_at ASC"
+    ).fetchall()
+    if not rows:
+        await ctx.out("(no pending reminders)")
+        return
+    now = int(time.time())
+    lines = [f"#{r['id']}  in {fmt_remaining(max(0, r['due_at'] - now))}  {r['text']}" for r in rows]
+    await ctx.out("\n".join(lines))
+
+
+async def cmd_sched(ctx: Ctx, args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: sched <chat_id> <duration> <msg>  |  sched list  |  sched del <id>")
+    if args[0] == "list":
+        rows = db().execute(
+            "SELECT id, chat_id, text, due_at FROM scheduled_messages WHERE fired=0 ORDER BY due_at ASC"
+        ).fetchall()
+        if not rows:
+            await ctx.out("(no pending scheduled messages)")
+            return
+        now = int(time.time())
+        lines = [
+            f"#{r['id']}  in {fmt_remaining(max(0, r['due_at'] - now))}  chat:{r['chat_id']}  {r['text'][:60]}"
+            for r in rows
+        ]
+        await ctx.out("\n".join(lines))
+        return
+    if args[0] in {"del", "delete", "rm", "cancel"}:
+        if len(args) < 2:
+            raise ValueError("usage: sched del <id>")
+        sid = int(args[1])
+        conn = db()
+        cur = conn.execute("DELETE FROM scheduled_messages WHERE id=? AND fired=0", (sid,))
+        conn.commit()
+        await ctx.out(f"cancelled scheduled #{sid}" if cur.rowcount else f"no pending scheduled #{sid}")
+        return
+    chat_ref, rest = ctx.take_chat(args)
+    if chat_ref is None or len(rest) < 2:
+        raise ValueError("usage: sched <chat_id> <duration> <msg>")
+    entity = await resolve_entity(ctx.client, chat_ref)
+    duration_s = parse_duration(rest[0])
+    text = " ".join(rest[1:])
+    due = int(time.time()) + duration_s
+    conn = db()
+    cur = conn.execute(
+        "INSERT INTO scheduled_messages(chat_id, text, due_at, created_at, fired) VALUES (?, ?, ?, ?, 0)",
+        (peer_id_of(entity), text, due, int(time.time())),
+    )
+    conn.commit()
+    await ctx.out(f"scheduled #{cur.lastrowid} for {fmt_remaining(duration_s)} from now -> {display_name(entity)}")
+
+
+async def cmd_avatars(ctx: Ctx, args: list[str]) -> None:
+    token = args[0] if args else None
+    user = await resolve_user(ctx, token)
+    out_dir = EXPORTS_DIR / "avatars" / str(user.id)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved = 0
+    async for photo in ctx.client.iter_profile_photos(user):
+        dest = out_dir / f"{photo.id}.jpg"
+        await call_with_flood_wait(ctx.client.download_media, photo, file=str(dest))
+        saved += 1
+        await pace(0.35)
+    await ctx.out(f"saved {saved} profile photo(s) for {user_label(user)} -> {out_dir}")
+
+
+async def cmd_saved(ctx: Ctx, args: list[str]) -> None:
+    if not args:
+        raise ValueError("usage: saved <msg...>")
+    await send_text(ctx.client, "me", " ".join(args))
+    success("saved to Saved Messages")
+    if ctx.source == "prefix":
+        await ctx.out("saved")
+
+
+async def reminder_ticker(handler) -> None:
+    import asyncio
+    while True:
+        await asyncio.sleep(15)
+        try:
+            now = int(time.time())
+            rows = db().execute(
+                "SELECT id, text FROM reminders WHERE fired=0 AND due_at<=?",
+                (now,),
+            ).fetchall()
+            for r in rows:
+                msg = f"⏰ REMINDER #{r['id']}: {r['text']}"
+                print(f"\n{'=' * 60}\n{msg}\n{'=' * 60}\n> ", end="", flush=True)
+                if handler.client is not None:
+                    try:
+                        await send_text(handler.client, "me", msg)
+                    except Exception:
+                        pass
+                conn = db()
+                conn.execute("UPDATE reminders SET fired=1 WHERE id=?", (r["id"],))
+                conn.commit()
+        except Exception as exc:
+            print(f"[reminder_ticker] {exc}")
+
+
+async def sched_ticker(handler) -> None:
+    import asyncio
+    while True:
+        await asyncio.sleep(15)
+        try:
+            now = int(time.time())
+            rows = db().execute(
+                "SELECT id, chat_id, text FROM scheduled_messages WHERE fired=0 AND due_at<=?",
+                (now,),
+            ).fetchall()
+            for r in rows:
+                fired = False
+                if handler.client is not None:
+                    try:
+                        await send_text(handler.client, r["chat_id"], r["text"])
+                        fired = True
+                    except Exception as exc:
+                        print(f"sched #{r['id']} send failed: {exc}")
+                conn = db()
+                conn.execute("UPDATE scheduled_messages SET fired=1 WHERE id=?", (r["id"],))
+                conn.commit()
+                if fired:
+                    info(f"posted scheduled #{r['id']} -> chat:{r['chat_id']}")
+        except Exception as exc:
+            print(f"[sched_ticker] {exc}")
+
+
+def _reg():
+    register(Command("note", cmd_note, "personal", "note add/list/search/del", "local notes"))
+    register(Command("bm", cmd_bm, "personal", "bm add/list/del", "bookmark messages"))
+    register(Command("remind", cmd_remind, "personal", "remind <duration> <text>", "reminder to Saved Messages"))
+    register(Command("reminders", cmd_reminders, "personal", "reminders", "list pending reminders"))
+    register(Command("sched", cmd_sched, "personal", "sched <chat_id> <duration> <msg>", "scheduled message", needs_chat=True))
+    register(Command("avatars", cmd_avatars, "personal", "avatars [user]", "download profile photos to exports/", user_target=True))
+    register(Command("saved", cmd_saved, "personal", "saved <msg>", "quick note to Saved Messages"))
+
+
+_reg()
