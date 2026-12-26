@@ -90,8 +90,15 @@ def inject_chat(args: list[str], chat_id: Optional[int], needs_chat: bool) -> li
     return [str(chat_id)] + list(args)
 
 
-def take_chat(args: list[str], current: Optional[int]) -> tuple[Optional[object], list[str]]:
+def take_chat(
+    args: list[str],
+    current: Optional[int],
+    user_target: bool = False,
+) -> tuple[Optional[object], list[str]]:
     if args and looks_like_chat_id(args[0]):
+        if user_target and current is not None and not args[0].startswith("-"):
+            if len(args) < 2 or not looks_like_chat_id(args[1]):
+                return current, list(args)
         ref: object
         if args[0].startswith("@"):
             ref = args[0]

@@ -15,7 +15,7 @@ def _looks_like_user_ref(token: str) -> bool:
     return token.lstrip("-").isdigit()
 
 
-async def resolve_user(ctx: Ctx, token: Optional[str] = None):
+async def resolve_user(ctx: Ctx, token: Optional[str] = None, *, fallback_self: bool = True):
     if ctx.client is None:
         raise RuntimeError("client is not connected")
     if token:
@@ -29,18 +29,25 @@ async def resolve_user(ctx: Ctx, token: Optional[str] = None):
             return await resolve_entity(ctx.client, replied.sender_id)
     if ctx.chat_id is not None:
         entity = await resolve_entity(ctx.client, ctx.chat_id)
-        if getattr(entity, "first_name", None) is not None or getattr(entity, "bot", None) is not None:
+        is_user = getattr(entity, "first_name", None) is not None or getattr(entity, "bot", None) is not None
+        is_self = ctx.me is not None and getattr(entity, "id", None) == getattr(ctx.me, "id", None)
+        if is_user and (fallback_self or not is_self):
             return entity
-    if ctx.me is not None:
+    if fallback_self and ctx.me is not None:
         return ctx.me
-    raise ValueError("specify a user id / @username, or reply to their message")
+    raise ValueError("reply to a user or pass @user/id")
 
 
-async def take_user(ctx: Ctx, args: list[str]) -> tuple[Any, list[str]]:
+async def take_user(
+    ctx: Ctx,
+    args: list[str],
+    *,
+    fallback_self: bool = True,
+) -> tuple[Any, list[str]]:
     if args and _looks_like_user_ref(args[0]):
-        user = await resolve_user(ctx, args[0])
+        user = await resolve_user(ctx, args[0], fallback_self=fallback_self)
         return user, args[1:]
-    user = await resolve_user(ctx, None)
+    user = await resolve_user(ctx, None, fallback_self=fallback_self)
     return user, args
 
 

@@ -101,6 +101,16 @@ async def maybe_auto_reply(client, event, me) -> None:
     sender_id = event.sender_id
     if sender_id is None or (me and sender_id == me.id):
         return
+    if sender_id == 777000:
+        return
+    sender = getattr(event, "sender", None)
+    if sender is None:
+        try:
+            sender = await event.get_sender()
+        except Exception:
+            sender = None
+    if getattr(sender, "bot", False):
+        return
     is_private = bool(event.is_private)
     if not is_private and not _mentioned(event, me):
         return

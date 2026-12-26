@@ -137,8 +137,8 @@ def mash_names(a: str, b: str) -> str:
     return a[: max(1, len(a) // 2)] + b[len(b) // 2 :]
 
 
-INVISIBLE = "\u2060"
+INVISIBLE = "\u00b7"
 EVERYONE_LINK = "https://@everyone@google.com"
-CLEAR_CHAT_BODY = "\u3164\n" + ("\n" * 80) + "\u3164"
-FLOOD_BODY = "\u3164\n" + ("\n" * 40) + "\u3164"
+CLEAR_CHAT_BODY = "\u00b7\n" + ("\u2800\n" * 78) + "\u00b7"
+FLOOD_BODY = "\u00b7\n" + ("\u2800\n" * 38) + "\u00b7"
 JUNK_NICK = ("\u0d6f\u200b" * 12)[:64]

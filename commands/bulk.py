@@ -15,7 +15,7 @@ from utils.textfx import (
     hide_mention,
     mash_names,
 )
-from utils.tg import display_name, send_text
+from utils.tg import display_name, is_fatal_bulk_error, send_text
 
 from .context import Ctx
 from .registry import Command, register
@@ -54,14 +54,18 @@ async def cmd_flood(ctx: Ctx, args: list[str]) -> None:
     count = 10
     if rest and rest[0].isdigit():
         count = max(1, min(int(rest[0]), 50))
-    for _ in range(count):
+    info(f"flooding x{count} in {display_name(entity)}")
+    sent = 0
+    for i in range(count):
         try:
             await send_text(ctx.client, entity, FLOOD_BODY)
-        except Exception:
+            sent += 1
+        except Exception as exc:
+            info(f"send {i + 1}/{count} failed: {exc}")
             await pace(2.0)
             continue
         await pace(FLOOD_PACE)
-    success(f"flooded {count} message(s)")
+    success(f"flooded {sent} message(s)")
 
 
 async def cmd_clearchat(ctx: Ctx, args: list[str]) -> None:
@@ -160,7 +164,10 @@ async def cmd_dmall(ctx: Ctx, args: list[str]) -> None:
         try:
             await send_text(ctx.client, user, msg)
             sent += 1
-        except Exception:
+        except Exception as exc:
+            if is_fatal_bulk_error(exc):
+                info(f"dmall stopped: {type(exc).__name__}: {exc}")
+                break
             failed += 1
         await pace(DM_PACE)
     success(f"sent {sent}, failed {failed}")

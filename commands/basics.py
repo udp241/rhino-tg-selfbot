@@ -4,7 +4,7 @@ from utils.branding import CYAN_DIM, GREEN, GREY, RESET, WHITE, info, success
 from utils.tg import display_name, entity_kind, peer_id_of, resolve_entity, send_text
 
 from .context import Ctx
-from .helptext import format_help, print_help
+from .helptext import format_help, format_help_overview, print_help
 from .registry import Command, register
 
 
@@ -14,7 +14,11 @@ async def cmd_help(ctx: Ctx, args: list[str]) -> None:
         print_help(category)
         return
     prefix = ctx.config.get("prefix", "$")
-    await ctx.send(ctx.chat_id, format_help(category, prefix=prefix))
+    if category:
+        text = format_help(category, prefix=prefix)
+    else:
+        text = format_help_overview(prefix)
+    await ctx.send(ctx.chat_id, text)
 
 
 async def cmd_chats(ctx: Ctx, args: list[str]) -> None:

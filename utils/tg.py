@@ -40,6 +40,9 @@ def display_name(entity: Any) -> str:
     return str(getattr(entity, "title", None) or getattr(entity, "username", None) or getattr(entity, "id", "?"))
 
 
+_dialogs_loaded: set[int] = set()
+
+
 async def resolve_entity(client, ref: Any):
     if ref is None:
         raise ValueError("missing chat or user target")
@@ -49,7 +52,29 @@ async def resolve_entity(client, ref: Any):
             ref = int(token)
         else:
             ref = token
-    return await call_with_flood_wait(client.get_entity, ref)
+    try:
+        return await call_with_flood_wait(client.get_entity, ref)
+    except ValueError as exc:
+        # raw ids fail until the session knows their access_hash
+        if "input entity" not in str(exc).lower() or id(client) in _dialogs_loaded:
+            raise
+        _dialogs_loaded.add(id(client))
+        await client.get_dialogs()
+        return await call_with_flood_wait(client.get_entity, ref)
+
+
+def is_fatal_bulk_error(exc: BaseException) -> bool:
+    from telethon.errors import (
+        ChatAdminRequiredError,
+        ChatWriteForbiddenError,
+        PeerFloodError,
+        UserBannedInChannelError,
+    )
+
+    return isinstance(
+        exc,
+        (PeerFloodError, ChatWriteForbiddenError, UserBannedInChannelError, ChatAdminRequiredError),
+    )
 
 
 async def send_text(client, chat, text: str, **kwargs):

@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Optional
 
-from utils.parse import inject_chat, resolve_alias
+from utils.parse import resolve_alias
 
 from .context import Ctx
 from .registry import get_command, load_commands
@@ -51,9 +51,8 @@ class CommandHandler:
             raise ValueError(f"{spec.name} is CLI-only — run it from the terminal")
 
         effective_chat = chat_id if chat_id is not None else self.current_chat_id
+        # don't prepend the chat id, commands read ctx.chat_id via take_chat
         call_args = list(args)
-        if source == "prefix":
-            call_args = inject_chat(call_args, effective_chat, spec.needs_chat)
 
         ctx = Ctx(
             client=self.client,
@@ -63,5 +62,6 @@ class CommandHandler:
             event=event,
             source=source,
             me=self.me,
+            user_target=spec.user_target,
         )
         await spec.func(ctx, call_args)

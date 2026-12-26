@@ -41,7 +41,7 @@ def test_hidemention_roundtrip():
 
 
 def test_mash_names():
-    assert mash_names("Trevor", "Rhino") == "Treino"
+    assert mash_names("Alpha", "Rhino") == "Alino"
 
 
 class _U:

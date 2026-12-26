@@ -28,6 +28,9 @@ async def handle_prefix_message(handler: "CommandHandler", event, prefix: str = 
     chat_id = event.chat_id
     spec = get_command(cmd)
 
+    from .snipe import ignore_delete
+
+    ignore_delete(chat_id, event.id)
     try:
         await delete_messages(handler.client, chat_id, [event.id])
     except Exception:

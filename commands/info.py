@@ -10,7 +10,7 @@ from telethon.tl.types import Channel, Chat, User
 
 from utils.branding import text_block
 from utils.http import get_json, get_text
-from utils.tg import display_name, entity_kind
+from utils.tg import display_name, entity_kind, peer_id_of
 
 from .context import Ctx
 from .registry import Command, register
@@ -61,7 +61,7 @@ async def cmd_chatinfo(ctx: Ctx, args: list[str]) -> None:
     entity = await ctx.resolve_chat(chat_ref)
     kind = entity_kind(entity)
     fields = [
-        ("id", str(getattr(entity, "id", "?"))),
+        ("id", str(peer_id_of(entity))),
         ("name", display_name(entity)),
         ("type", kind),
         ("username", f"@{entity.username}" if getattr(entity, "username", None) else "(none)"),

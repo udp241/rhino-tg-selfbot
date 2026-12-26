@@ -13,6 +13,7 @@ from .resolve import resolve_user
 _KEY = "copycat_users"
 _COOLDOWN_SECONDS = 1.0
 _last_reply_at: dict[int, float] = {}
+_last_mirrored: dict[int, str] = {}
 
 
 def _load_targets() -> set[int]:
@@ -66,7 +67,7 @@ async def cmd_copycat(ctx: Ctx, args: list[str]) -> None:
     raise ValueError(f"unknown copycat subcommand: {sub}")
 
 
-async def maybe_mirror(client, event, me) -> None:
+async def maybe_mirror(client, event, me, prefix: str = "$") -> None:
     if event.out:
         return
     sender_id = event.sender_id
@@ -76,17 +77,22 @@ async def maybe_mirror(client, event, me) -> None:
     if not targets or sender_id not in targets:
         return
     chat_id = event.chat_id
+    content = event.message.message or ""
+    if not content:
+        return
+    if prefix and content.lstrip().startswith(prefix):
+        return
+    if _last_mirrored.get(chat_id) == content:
+        return
     now = time.time()
     last = _last_reply_at.get(chat_id, 0)
     if now - last < _COOLDOWN_SECONDS:
         return
     _last_reply_at[chat_id] = now
-    content = event.message.message or ""
-    if not content:
-        return
     await asyncio.sleep(0.4)
     try:
         await send_text(client, chat_id, content)
+        _last_mirrored[chat_id] = content
     except Exception:
         _last_reply_at.pop(chat_id, None)
 

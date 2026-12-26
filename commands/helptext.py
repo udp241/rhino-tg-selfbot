@@ -79,6 +79,18 @@ def format_help(category: str | None = None, prefix: str = "") -> str:
     return "\n".join(lines)
 
 
+def format_help_overview(prefix: str = "") -> str:
+    load_commands()
+    cmds = all_commands()
+    lines = ["rhino-tg-selfbot", ""]
+    for cat in categories():
+        names = [c.name for c in cmds if c.category == cat]
+        lines.append(f"{CATEGORY_TITLES.get(cat, cat)}: " + ", ".join(names))
+    lines.append("")
+    lines.append(f"{prefix}help <category> for usage")
+    return "\\n".join(lines)
+
+
 def print_help(category: str | None = None) -> None:
     load_commands()
     cmds = all_commands()

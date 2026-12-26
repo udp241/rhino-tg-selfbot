@@ -94,7 +94,7 @@ async def amain() -> None:
         except Exception as e:
             error(f"mention log crashed: {e}")
         try:
-            await maybe_mirror(client, event, me)
+            await maybe_mirror(client, event, me, prefix)
         except Exception as e:
             error(f"copycat crashed: {e}")
 
@@ -108,7 +108,6 @@ async def amain() -> None:
     @client.on(events.MessageEdited)
     async def on_edited(event):
         try:
-            cache_message(event.chat_id, event.message)
             record_edit(event.chat_id, event.message)
         except Exception:
             pass

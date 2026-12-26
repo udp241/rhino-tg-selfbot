@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
+from telethon.errors import AboutTooLongError
 from telethon.tl.functions.account import UpdateProfileRequest
 from telethon.tl.functions.photos import DeletePhotosRequest, UploadProfilePhotoRequest
 
@@ -21,7 +22,10 @@ async def cmd_bio(ctx: Ctx, args: list[str]) -> None:
     if not args:
         raise ValueError("usage: bio <text...>")
     text = " ".join(args)
-    await call_with_flood_wait(ctx.client, UpdateProfileRequest(about=text))
+    try:
+        await call_with_flood_wait(ctx.client, UpdateProfileRequest(about=text))
+    except AboutTooLongError:
+        raise ValueError("bio is too long, telegram allows 70 chars (140 with premium)")
     success(f"bio set: {text[:80]}")
     if ctx.source == "prefix":
         await ctx.out("bio updated")

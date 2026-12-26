@@ -8,7 +8,8 @@ from utils.branding import GREY, RESET, WHITE, YELLOW, info
 from .context import Ctx
 from .registry import Command, register
 
-_by_msg: dict[int, dict] = {}
+_by_msg: dict[tuple[Optional[int], int], dict] = {}
+_ignored: set[tuple[Optional[int], int]] = set()
 _sniped: dict[int, dict] = {}
 _edited: dict[int, dict] = {}
 _MAX_CACHE = 4000
@@ -29,15 +30,42 @@ def cache_message(chat_id: Optional[int], message: Any) -> None:
         "content": getattr(message, "message", None) or getattr(message, "text", "") or "",
         "ts": int(time.time()),
     }
-    _by_msg[mid] = payload
+    _by_msg[(payload["chat_id"], mid)] = payload
     if len(_by_msg) > _MAX_CACHE:
         for key in list(_by_msg.keys())[: len(_by_msg) - _MAX_CACHE]:
             _by_msg.pop(key, None)
 
 
+def ignore_delete(chat_id: Optional[int], msg_id: int) -> None:
+    _ignored.add((chat_id, msg_id))
+    if len(_ignored) > 500:
+        for key in list(_ignored)[:250]:
+            _ignored.discard(key)
+
+
+def _was_ignored(chat_id: Optional[int], mid: int) -> bool:
+    if (chat_id, mid) in _ignored:
+        return True
+    return chat_id is None and any(m == mid for _, m in _ignored)
+
+
+def _find_cached(mid: int, chat_id: Optional[int]) -> Optional[dict]:
+    if chat_id is not None:
+        return _by_msg.get((chat_id, mid))
+    hits = [v for (_, m), v in _by_msg.items() if m == mid]
+    if not hits:
+        return None
+    if chat_id is None:
+        plain = [h for h in hits if not str(h.get("chat_id") or "").startswith("-100")]
+        hits = plain or hits
+    return max(hits, key=lambda h: h.get("ts", 0))
+
+
 def record_delete(deleted_ids: list[int], chat_id: Optional[int] = None) -> None:
     for mid in deleted_ids:
-        cached = _by_msg.get(mid)
+        if _was_ignored(chat_id, mid):
+            continue
+        cached = _find_cached(mid, chat_id)
         if not cached:
             continue
         cid = chat_id if chat_id is not None else cached.get("chat_id")
@@ -52,9 +80,11 @@ def record_edit(chat_id: Optional[int], message: Any) -> None:
     if message is None:
         return
     mid = getattr(message, "id", None)
-    old = _by_msg.get(mid) if mid is not None else None
-    new_text = getattr(message, "message", None) or getattr(message, "text", "") or ""
     cid = chat_id if chat_id is not None else getattr(message, "chat_id", None)
+    old = _by_msg.get((cid, mid)) if mid is not None else None
+    if old is None and mid is not None:
+        old = _find_cached(mid, cid)
+    new_text = getattr(message, "message", None) or getattr(message, "text", "") or ""
     if cid is None:
         return
     _edited[int(cid)] = {
@@ -78,6 +108,7 @@ def get_editsnipe(chat_id: int) -> Optional[dict]:
 
 def reset_caches() -> None:
     _by_msg.clear()
+    _ignored.clear()
     _sniped.clear()
     _edited.clear()
 

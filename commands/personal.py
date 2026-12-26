@@ -261,6 +261,22 @@ async def cmd_saved(ctx: Ctx, args: list[str]) -> None:
         await ctx.out("saved")
 
 
+def _mark_fired(table: str, row_id: int) -> None:
+    conn = db()
+    conn.execute(f"UPDATE {table} SET fired=1 WHERE id=?", (row_id,))
+    conn.commit()
+
+
+def _is_transient(exc: BaseException) -> bool:
+    import asyncio
+
+    from telethon.errors import FloodWaitError, ServerError, TimedOutError
+
+    if isinstance(exc, (FloodWaitError, ServerError, TimedOutError, ConnectionError, OSError, asyncio.TimeoutError)):
+        return True
+    return False
+
+
 async def reminder_ticker(handler) -> None:
     import asyncio
     while True:
@@ -274,14 +290,15 @@ async def reminder_ticker(handler) -> None:
             for r in rows:
                 msg = f"⏰ REMINDER #{r['id']}: {r['text']}"
                 print(f"\n{'=' * 60}\n{msg}\n{'=' * 60}\n> ", end="", flush=True)
-                if handler.client is not None:
-                    try:
-                        await send_text(handler.client, "me", msg)
-                    except Exception:
-                        pass
-                conn = db()
-                conn.execute("UPDATE reminders SET fired=1 WHERE id=?", (r["id"],))
-                conn.commit()
+                if handler.client is None:
+                    continue
+                try:
+                    await send_text(handler.client, "me", msg)
+                except Exception as exc:
+                    print(f"reminder #{r['id']} send failed: {exc}")
+                    if _is_transient(exc):
+                        continue
+                _mark_fired("reminders", r["id"])
         except Exception as exc:
             print(f"[reminder_ticker] {exc}")
 
@@ -297,18 +314,19 @@ async def sched_ticker(handler) -> None:
                 (now,),
             ).fetchall()
             for r in rows:
-                fired = False
-                if handler.client is not None:
-                    try:
-                        await send_text(handler.client, r["chat_id"], r["text"])
-                        fired = True
-                    except Exception as exc:
-                        print(f"sched #{r['id']} send failed: {exc}")
-                conn = db()
-                conn.execute("UPDATE scheduled_messages SET fired=1 WHERE id=?", (r["id"],))
-                conn.commit()
-                if fired:
-                    info(f"posted scheduled #{r['id']} -> chat:{r['chat_id']}")
+                if handler.client is None:
+                    continue
+                try:
+                    target = await resolve_entity(handler.client, r["chat_id"])
+                    await send_text(handler.client, target, r["text"])
+                except Exception as exc:
+                    print(f"sched #{r['id']} send failed: {exc}")
+                    if _is_transient(exc):
+                        continue
+                    _mark_fired("scheduled_messages", r["id"])
+                    continue
+                _mark_fired("scheduled_messages", r["id"])
+                info(f"posted scheduled #{r['id']} -> chat:{r['chat_id']}")
         except Exception as exc:
             print(f"[sched_ticker] {exc}")
 
