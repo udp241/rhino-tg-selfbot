@@ -1090,3 +1090,735 @@ async def test_translate_result_and_bad_language(monkeypatch):
     monkeypatch.setattr(info, "get_json", bad)
     with pytest.raises(ValueError, match="could not translate from en to zz"):
         await info.cmd_translate(make_ctx(InfoClient(), chat_id=555), ["zz", "hello"])
+
+
+@pytest.mark.asyncio
+async def test_editsnipe_telegram_is_html_and_escaped():
+    from commands import snipe
+
+    snipe.reset_caches()
+    snipe.cache_message(555, _msg(8, "a <b> & **c**"))
+    snipe.record_edit(555, _msg(8, "see [x](https://e.com)"))
+    client = InfoClient({555: SimpleNamespace(id=555)})
+    await snipe.cmd_editsnipe(make_ctx(client, chat_id=555), [])
+    assert client.sent_kwargs[0]["parse_mode"] == "html"
+    chat, text = client.sent[0]
+    assert chat == 555
+    assert text.startswith("<b>editsnipe</b> 9 (")
+    assert "<b>before:</b> a &lt;b&gt; &amp; **c**" in text
+    assert "<b>after:</b> see [x](https://e.com)" in text
+
+
+@pytest.mark.asyncio
+async def test_editsnipe_cli_stays_plain(capsys):
+    from commands import snipe
+
+    snipe.reset_caches()
+    snipe.cache_message(555, _msg(8, "before text"))
+    snipe.record_edit(555, _msg(8, "after text"))
+    client = InfoClient({555: SimpleNamespace(id=555)})
+    await snipe.cmd_editsnipe(make_ctx(client, chat_id=555, source="cli"), [])
+    out = capsys.readouterr().out
+    assert "before: before text" in out
+    assert "after:  after text" in out
+    assert "<b>" not in out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_snipe_telegram_is_html_and_escaped():
+    from commands import snipe
+
+    snipe.reset_caches()
+    snipe.cache_message(555, _msg(7, "deleted <b> & [x](https://e.com)"))
+    snipe.record_delete([7], 555)
+    client = InfoClient({555: SimpleNamespace(id=555)})
+    await snipe.cmd_snipe(make_ctx(client, chat_id=555), [])
+    assert client.sent_kwargs[0]["parse_mode"] == "html"
+    chat, text = client.sent[0]
+    assert chat == 555
+    assert text.startswith("<b>snipe</b> 9 (")
+    assert text.endswith("\ndeleted &lt;b&gt; &amp; [x](https://e.com)")
+
+
+@pytest.mark.asyncio
+async def test_snipe_cli_stays_plain(capsys):
+    from commands import snipe
+
+    snipe.reset_caches()
+    snipe.cache_message(555, _msg(7, "deleted text"))
+    snipe.record_delete([7], 555)
+    client = InfoClient({555: SimpleNamespace(id=555)})
+    await snipe.cmd_snipe(make_ctx(client, chat_id=555, source="cli"), [])
+    out = capsys.readouterr().out
+    assert "sniped:" in out
+    assert "deleted text" in out
+    assert "<b>" not in out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_note_tag_filter_delete_and_bad_id(tmp_db):
+    from commands import personal
+
+    client = InfoClient()
+    ctx = make_ctx(client, chat_id=555)
+    await personal.cmd_note(ctx, ["add", "alpha", "#work"])
+    await personal.cmd_note(ctx, ["add", "beta", "#homework"])
+    client.sent.clear()
+    await personal.cmd_note(ctx, ["list", "work"])
+    text = client.sent[-1][1]
+    assert "alpha" in text
+    assert "beta" not in text
+
+    with pytest.raises(ValueError, match="^usage: note del <id>$"):
+        await personal.cmd_note(ctx, ["del", "abc"])
+    with pytest.raises(ValueError, match="^no note #999$"):
+        await personal.cmd_note(ctx, ["del", "999"])
+    await personal.cmd_note(ctx, ["del", "#1"])
+    assert client.sent[-1][1] == "deleted note #1"
+    assert db().execute("SELECT COUNT(*) FROM notes").fetchone()[0] == 1
+
+
+@pytest.mark.asyncio
+async def test_note_list_telegram_is_html_and_escaped(tmp_db):
+    from commands import personal
+
+    client = InfoClient()
+    ctx = make_ctx(client, chat_id=555)
+    await personal.cmd_note(ctx, ["add", "buy", "__milk__", "<b>", "&", "#shop"])
+    client.sent.clear()
+    await personal.cmd_note(ctx, ["LIST"])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == (
+        "<b>notes</b> (1)\n\n"
+        "<code>#1</code> [shop]  buy __milk__ &lt;b&gt; &amp; #shop"
+    )
+    client.sent.clear()
+    await personal.cmd_note(ctx, ["search", "milk"])
+    assert "<code>#1</code> [shop]  buy __milk__" in client.sent[-1][1]
+    client.sent.clear()
+    await personal.cmd_note(ctx, ["search", "zzz"])
+    assert client.sent[-1][1] == "(no matches)"
+
+
+@pytest.mark.asyncio
+async def test_note_list_cli_stays_plain(tmp_db, capsys):
+    from commands import personal
+
+    client = InfoClient()
+    ctx = make_ctx(client, chat_id=555, source="cli")
+    await personal.cmd_note(ctx, ["add", "plain <note>"])
+    await personal.cmd_note(ctx, ["list"])
+    out = capsys.readouterr().out
+    assert "#1  plain <note>" in out
+    assert "<b>" not in out
+    assert client.sent == []
+
+
+class BookmarkClient(InfoClient):
+    def __init__(self, entities=None, message=None):
+        super().__init__(entities)
+        self.message = message
+        self.fetched = []
+
+    async def get_messages(self, entity, ids=None):
+        self.fetched.append((entity, ids))
+        return self.message
+
+
+def _bm_message(mid, text):
+    async def get_chat():
+        return SimpleNamespace(id=777, title="grp <x>", username=None)
+
+    async def get_sender():
+        return SimpleNamespace(id=9, first_name="Bob_X")
+
+    return SimpleNamespace(id=mid, message=text, sender_id=9, get_chat=get_chat, get_sender=get_sender)
+
+
+@pytest.mark.asyncio
+async def test_bm_topic_links_use_message_id(tmp_db):
+    from commands import personal
+
+    group = make_supergroup(1234567890)
+    client = BookmarkClient({-1001234567890: group, "somechannel": group}, _bm_message(55, "hi"))
+    ctx = make_ctx(client, chat_id=555)
+    await personal.cmd_bm(ctx, ["add", "https://t.me/c/1234567890/7/55"])
+    await personal.cmd_bm(ctx, ["add", "https://t.me/somechannel/7/55"])
+    await personal.cmd_bm(ctx, ["add", "https://t.me/somechannel/55"])
+    assert [ids for _, ids in client.fetched] == [55, 55, 55]
+    assert client.sent[-1][1] == "bookmark #3"
+
+    client.message = None
+    with pytest.raises(ValueError, match="^could not fetch that message$"):
+        await personal.cmd_bm(ctx, ["add", "https://t.me/somechannel/56"])
+
+
+@pytest.mark.asyncio
+async def test_bm_list_telegram_is_html_and_delete_checks_id(tmp_db):
+    from commands import personal
+
+    conn = db()
+    conn.execute(
+        "INSERT INTO bookmarks(jump_url, content, author, chat_name, chat_id, message_id, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("https://t.me/somechannel/2", "see __this__ <b> &", "A_b", "chat <1>", 1, 2, 0),
+    )
+    conn.commit()
+    client = InfoClient()
+    ctx = make_ctx(client, chat_id=555)
+    await personal.cmd_bm(ctx, ["list"])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == (
+        "<b>bookmarks</b> (1)\n\n"
+        "<code>#1</code> <b>[chat &lt;1&gt;]</b> A_b: see __this__ &lt;b&gt; &amp;\n"
+        '      <a href="https://t.me/somechannel/2">https://t.me/somechannel/2</a>'
+    )
+
+    with pytest.raises(ValueError, match="^usage: bm del <id>$"):
+        await personal.cmd_bm(ctx, ["del", "abc"])
+    with pytest.raises(ValueError, match="^no bookmark #42$"):
+        await personal.cmd_bm(ctx, ["del", "42"])
+    await personal.cmd_bm(ctx, ["del", "1"])
+    assert client.sent[-1][1] == "deleted bookmark #1"
+
+
+@pytest.mark.asyncio
+async def test_bm_list_cli_stays_plain(tmp_db, capsys):
+    from commands import personal
+
+    conn = db()
+    conn.execute(
+        "INSERT INTO bookmarks(jump_url, content, author, chat_name, chat_id, message_id, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ("chat:-777/55", "hello bm", "Bob", "grp", -777, 55, 0),
+    )
+    conn.commit()
+    client = InfoClient()
+    await personal.cmd_bm(make_ctx(client, chat_id=555, source="cli"), ["list"])
+    out = capsys.readouterr().out
+    assert "#1  [grp] Bob: hello bm" in out
+    assert "chat:-777/55" in out
+    assert "<b>" not in out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_remind_delete_checks_id_and_rejects_zero_duration(tmp_db):
+    from commands import personal
+
+    client = InfoClient()
+    ctx = make_ctx(client, chat_id=555)
+    await personal.cmd_remind(ctx, ["10m", "call", "mom"])
+    rid = db().execute("SELECT id FROM reminders").fetchone()["id"]
+
+    with pytest.raises(ValueError, match="^usage: remind del <id>$"):
+        await personal.cmd_remind(ctx, ["del", "abc"])
+    with pytest.raises(ValueError, match="^no pending reminder #999$"):
+        await personal.cmd_remind(ctx, ["del", "999"])
+    with pytest.raises(ValueError, match="^duration must be positive$"):
+        await personal.cmd_remind(ctx, ["0", "now"])
+    assert db().execute("SELECT COUNT(*) FROM reminders").fetchone()[0] == 1
+
+    await personal.cmd_remind(ctx, ["DEL", str(rid)])
+    assert client.sent[-1][1] == f"deleted reminder #{rid}"
+    with pytest.raises(ValueError, match=f"^no pending reminder #{rid}$"):
+        await personal.cmd_remind(ctx, ["del", str(rid)])
+
+
+@pytest.mark.asyncio
+async def test_reminders_telegram_is_html_and_escaped(tmp_db):
+    from commands import personal
+
+    conn = db()
+    conn.execute(
+        "INSERT INTO reminders(text, due_at, chat_id, created_at, fired) VALUES (?, ?, ?, ?, 0)",
+        ("call __mom__ <b> & dad", int(time.time()) + 3600, None, int(time.time())),
+    )
+    conn.commit()
+    client = InfoClient()
+    await personal.cmd_remind(make_ctx(client, chat_id=555), ["list"])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    text = client.sent[-1][1]
+    assert text.startswith("<b>reminders</b> (1)\n\n<code>#1</code> in ")
+    assert text.endswith("  call __mom__ &lt;b&gt; &amp; dad")
+
+
+@pytest.mark.asyncio
+async def test_reminders_cli_stays_plain(tmp_db, capsys):
+    from commands import personal
+
+    conn = db()
+    conn.execute(
+        "INSERT INTO reminders(text, due_at, chat_id, created_at, fired) VALUES (?, ?, ?, ?, 0)",
+        ("stretch <now>", int(time.time()) + 600, None, int(time.time())),
+    )
+    conn.commit()
+    client = InfoClient()
+    await personal.cmd_reminders(make_ctx(client, chat_id=555, source="cli"), [])
+    out = capsys.readouterr().out
+    assert "#1  in " in out
+    assert "stretch <now>" in out
+    assert "<b>" not in out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_sched_list_telegram_is_html_and_escaped(tmp_db):
+    from commands import personal
+
+    conn = db()
+    conn.execute(
+        "INSERT INTO scheduled_messages(chat_id, text, due_at, created_at, fired) VALUES (?, ?, ?, ?, 0)",
+        (-100777, "post __later__ <b> & co", int(time.time()) + 600, int(time.time())),
+    )
+    conn.commit()
+    client = InfoClient()
+    await personal.cmd_sched(make_ctx(client, chat_id=-100777), ["LIST"])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    text = client.sent[-1][1]
+    assert text.startswith("<b>scheduled</b> (1)\n\n<code>#1</code> in ")
+    assert text.endswith("  chat <code>-100777</code>  post __later__ &lt;b&gt; &amp; co")
+
+
+@pytest.mark.asyncio
+async def test_sched_bad_delete_id_and_zero_duration(tmp_db):
+    from commands import personal
+
+    group = make_supergroup()
+    client = InfoClient({-100777: group})
+    ctx = make_ctx(client, chat_id=-100777)
+    with pytest.raises(ValueError, match="^usage: sched del <id>$"):
+        await personal.cmd_sched(ctx, ["del", "abc"])
+    with pytest.raises(ValueError, match="^duration must be positive$"):
+        await personal.cmd_sched(ctx, ["0", "hello"])
+    assert db().execute("SELECT COUNT(*) FROM scheduled_messages").fetchone()[0] == 0
+    await personal.cmd_sched(ctx, ["del", "5"])
+    assert client.sent[-1][1] == "no pending scheduled #5"
+
+
+@pytest.mark.asyncio
+async def test_sched_list_cli_stays_plain(tmp_db, capsys):
+    from commands import personal
+
+    conn = db()
+    conn.execute(
+        "INSERT INTO scheduled_messages(chat_id, text, due_at, created_at, fired) VALUES (?, ?, ?, ?, 0)",
+        (-100777, "later <x>", int(time.time()) + 600, int(time.time())),
+    )
+    conn.commit()
+    client = InfoClient()
+    await personal.cmd_sched(make_ctx(client, chat_id=-100777, source="cli"), ["list"])
+    out = capsys.readouterr().out
+    assert "chat:-100777  later <x>" in out
+    assert "<b>" not in out
+    assert client.sent == []
+
+
+class AvatarClient(InfoClient):
+    def __init__(self, entities=None, photos=()):
+        super().__init__(entities)
+        self.photos = list(photos)
+
+    async def iter_profile_photos(self, user):
+        for photo in self.photos:
+            yield photo
+
+    async def download_media(self, photo, file=None):
+        return file
+
+
+@pytest.mark.asyncio
+async def test_avatars_telegram_hides_local_path(tmp_db, monkeypatch, tmp_path):
+    from commands import personal
+
+    monkeypatch.setattr(personal, "EXPORTS_DIR", tmp_path / "exports")
+
+    async def no_pace(*a, **k):
+        return None
+
+    monkeypatch.setattr(personal, "pace", no_pace)
+    user = User(id=42, first_name="Ann__B", username="ann")
+    client = AvatarClient({"@ann": user}, [SimpleNamespace(id=1)])
+    await personal.cmd_avatars(make_ctx(client, chat_id=555, user_target=True), ["@ann"])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == (
+        "saved <b>1</b> profile photo(s) for Ann__B (@ann) -> <code>exports/avatars/42</code>"
+    )
+    assert str(tmp_path) not in client.sent[-1][1]
+
+
+@pytest.mark.asyncio
+async def test_avatars_cli_shows_full_path(tmp_db, monkeypatch, tmp_path, capsys):
+    from commands import personal
+
+    monkeypatch.setattr(personal, "EXPORTS_DIR", tmp_path / "exports")
+    user = User(id=42, first_name="Ann")
+    client = AvatarClient({"@ann": user})
+    await personal.cmd_avatars(make_ctx(client, chat_id=555, source="cli", user_target=True), ["@ann"])
+    out = capsys.readouterr().out
+    assert "saved 0 profile photo(s) for Ann (42) -> " in out
+    assert str(tmp_path / "exports" / "avatars" / "42") in out
+    assert client.sent == []
+
+
+class SavedClient(InfoClient):
+    async def send_message(self, chat, text, **kwargs):
+        self.sent_kwargs.append(kwargs)
+        return await FakeClient.send_message(self, chat, text, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_saved_keeps_text_literal(tmp_db):
+    from commands import personal
+
+    client = SavedClient()
+    await personal.cmd_saved(make_ctx(client, chat_id=555), ["note", "__keep__", "[x](http://a)"])
+    assert client.sent[0] == ("me", "note __keep__ [x](http://a)")
+    assert "parse_mode" in client.sent_kwargs[0]
+    assert client.sent_kwargs[0]["parse_mode"] is None
+    assert client.sent[-1] == (555, "saved")
+
+
+@pytest.mark.asyncio
+async def test_afk_telegram_status_is_html_and_bad_cooldown(tmp_db):
+    from commands import afk
+
+    client = SavedClient()
+    ctx = make_ctx(client, chat_id=555)
+    try:
+        await afk.cmd_afk(ctx, ["back", "__soon__", "<b>"])
+        assert client.sent_kwargs[-1]["parse_mode"] == "html"
+        assert client.sent[-1][1] == "<b>AFK on</b>\n<b>message:</b> back __soon__ &lt;b&gt;"
+        await afk.cmd_afk(ctx, ["status"])
+        assert client.sent_kwargs[-1]["parse_mode"] == "html"
+        assert client.sent[-1][1] == (
+            "<b>AFK</b> on\n<b>cooldown:</b> 600s\n<b>message:</b> back __soon__ &lt;b&gt;"
+        )
+        with pytest.raises(ValueError, match="^usage: afk cooldown <seconds>$"):
+            await afk.cmd_afk(ctx, ["cooldown", "abc"])
+        await afk.cmd_afk(ctx, ["cooldown", "45"])
+        assert client.sent[-1][1] == "AFK cooldown 45s"
+    finally:
+        afk._state.enabled = False
+        afk._state.message = afk.DEFAULT_MSG
+        afk._state.cooldown = afk.DEFAULT_COOLDOWN
+
+
+@pytest.mark.asyncio
+async def test_afk_cli_status_stays_plain_and_reply_is_literal(tmp_db, capsys):
+    from commands import afk
+
+    client = SavedClient()
+    try:
+        await afk.cmd_afk(make_ctx(client, chat_id=555, source="cli"), ["busy __now__"])
+        await afk.cmd_afk(make_ctx(client, chat_id=555, source="cli"), ["status"])
+        out = capsys.readouterr().out
+        assert "AFK on. message: 'busy __now__'" in out
+        assert "<b>" not in out
+        assert client.sent == []
+
+        afk._state.last_reply.clear()
+        event = SimpleNamespace(
+            out=False, sender_id=51, is_private=True, chat_id=51,
+            sender=make_user(51), message=SimpleNamespace(message="hi", mentioned=False),
+        )
+        await afk.maybe_auto_reply(client, event, make_user(1))
+        assert client.sent == [(51, "busy __now__")]
+        assert client.sent_kwargs[-1]["parse_mode"] is None
+    finally:
+        afk._state.enabled = False
+        afk._state.message = afk.DEFAULT_MSG
+        afk._state.last_reply.clear()
+
+
+@pytest.mark.asyncio
+async def test_copycat_on_without_target_in_group_is_rejected(tmp_db):
+    from commands import copycat
+
+    group = make_group(777)
+    client = SavedClient({-777: group})
+    ctx = make_ctx(client, chat_id=-777, me=make_user(1, "Me"))
+    ctx.event = object()
+    copycat._save_targets(set())
+    with pytest.raises(ValueError, match="^reply to a user or pass @user/id$"):
+        await copycat.cmd_copycat(ctx, ["on"])
+    assert copycat._load_targets() == set()
+    assert client.sent == []
+
+    replied = SimpleNamespace(get_sender=None, sender_id=9)
+
+    async def get_sender():
+        return make_user(9, "Bob")
+
+    replied.get_sender = get_sender
+    ctx = make_ctx(client, chat_id=-777, me=make_user(1, "Me"), reply=replied)
+    ctx.event = object()
+    await copycat.cmd_copycat(ctx, ["on"])
+    assert copycat._load_targets() == {9}
+    assert client.sent[-1][1] == "copying user 9"
+    copycat._save_targets(set())
+
+
+@pytest.mark.asyncio
+async def test_copycat_list_telegram_is_html_and_mirror_is_literal(tmp_db, monkeypatch):
+    from commands import copycat
+
+    copycat._save_targets({123456, 77})
+    client = SavedClient()
+    await copycat.cmd_copycat(make_ctx(client, chat_id=555), ["list"])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == "<b>copycat targets</b> (2): <code>77</code>, <code>123456</code>"
+
+    async def no_sleep(*a, **k):
+        return None
+
+    monkeypatch.setattr(copycat.asyncio, "sleep", no_sleep)
+    copycat._last_reply_at.clear()
+    copycat._last_mirrored.clear()
+    event = SimpleNamespace(
+        out=False, sender_id=77, chat_id=555,
+        message=SimpleNamespace(message="look __here__ [x](http://a)"),
+    )
+    await copycat.maybe_mirror(client, event, make_user(1), "$")
+    assert client.sent[-1] == (555, "look __here__ [x](http://a)")
+    assert client.sent_kwargs[-1]["parse_mode"] is None
+    copycat._save_targets(set())
+
+
+@pytest.mark.asyncio
+async def test_copycat_list_cli_stays_plain(tmp_db, capsys):
+    from commands import copycat
+
+    copycat._save_targets({77})
+    client = SavedClient()
+    await copycat.cmd_copycat(make_ctx(client, chat_id=555, source="cli"), ["list"])
+    out = capsys.readouterr().out
+    assert "copycat targets: 77" in out
+    assert "<code>" not in out
+    assert client.sent == []
+    copycat._save_targets(set())
+
+
+def _add_mention(sender, chat, content):
+    conn = db()
+    conn.execute(
+        "INSERT INTO mentions(chat_id, message_id, sender_id, sender_name, chat_name, content, created_at, dismissed) "
+        "VALUES (1, 1, 2, ?, ?, ?, 0, 0)",
+        (sender, chat, content),
+    )
+    conn.commit()
+    return conn.execute("SELECT MAX(id) FROM mentions").fetchone()[0]
+
+
+@pytest.mark.asyncio
+async def test_mentions_list_telegram_is_html_and_escaped(tmp_db):
+    from commands import mentions
+
+    _add_mention("bob_x", "grp <1>", "hey __you__ <3 & **all**")
+    client = SavedClient()
+    await mentions.cmd_mentions(make_ctx(client, chat_id=555), [])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == (
+        "<b>mentions</b> (1)\n\n"
+        "<code>#1</code> <b>[grp &lt;1&gt;]</b> bob_x: hey __you__ &lt;3 &amp; **all**"
+    )
+
+
+@pytest.mark.asyncio
+async def test_mentions_dismiss_checks_id(tmp_db):
+    from commands import mentions
+
+    mid = _add_mention("bob", "grp", "hi")
+    client = SavedClient()
+    ctx = make_ctx(client, chat_id=555)
+    with pytest.raises(ValueError, match="^usage: mentions dismiss <id>$"):
+        await mentions.cmd_mentions(ctx, ["dismiss", "abc"])
+    with pytest.raises(ValueError, match="^no mention #999$"):
+        await mentions.cmd_mentions(ctx, ["dismiss", "999"])
+    await mentions.cmd_mentions(ctx, ["dismiss", f"#{mid}"])
+    assert client.sent[-1][1] == f"dismissed mention #{mid}"
+    with pytest.raises(ValueError, match=f"^no mention #{mid}$"):
+        await mentions.cmd_mentions(ctx, ["dismiss", str(mid)])
+    await mentions.cmd_mentions(ctx, ["list"])
+    assert client.sent[-1][1] == "(no mentions logged)"
+
+
+@pytest.mark.asyncio
+async def test_mentions_cli_list_stays_plain(tmp_db, capsys):
+    from commands import mentions
+
+    _add_mention("bob", "grp", "hey <3")
+    client = SavedClient()
+    await mentions.cmd_mentions(make_ctx(client, chat_id=555, source="cli"), ["list"])
+    out = capsys.readouterr().out
+    assert "#1  [grp] bob: hey <3" in out
+    assert "<b>" not in out
+    assert client.sent == []
+
+
+class PfpClient(SavedClient):
+    def __init__(self, photos=None):
+        super().__init__()
+        self.photos = photos or []
+        self.uploads = []
+
+    async def get_profile_photos(self, who, limit=1):
+        return self.photos
+
+    async def upload_file(self, f):
+        self.uploads.append(f)
+        return "uploaded"
+
+    async def __call__(self, req):
+        self.calls.append(type(req).__name__)
+        return None
+
+
+@pytest.mark.asyncio
+async def test_pfp_clear_confirms_in_telegram():
+    from commands import selfedit
+
+    client = PfpClient(photos=["p1"])
+    await selfedit.cmd_pfp(make_ctx(client, chat_id=555), ["clear"])
+    assert client.calls == ["DeletePhotosRequest"]
+    assert client.sent[-1] == (555, "pfp cleared")
+
+    client = PfpClient()
+    await selfedit.cmd_pfp(make_ctx(client, chat_id=555), ["clear"])
+    assert client.calls == []
+    assert client.sent[-1] == (555, "no profile photo to clear")
+
+    client = PfpClient(photos=["p1"])
+    await selfedit.cmd_pfp(make_ctx(client, chat_id=555, source="cli"), ["clear"])
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_pfp_rejects_failed_downloads(monkeypatch):
+    from commands import selfedit
+
+    client = PfpClient()
+    replied = SimpleNamespace(media=object())
+
+    async def dl(file=None):
+        return None
+
+    replied.download_media = dl
+    with pytest.raises(ValueError, match="^could not download the replied media$"):
+        await selfedit.cmd_pfp(make_ctx(client, chat_id=555, reply=replied), [])
+    assert client.uploads == []
+
+    async def bad(url):
+        raise RuntimeError("GET failed")
+
+    monkeypatch.setattr(selfedit, "get_bytes", bad)
+    with pytest.raises(ValueError, match="^could not download that image$"):
+        await selfedit.cmd_pfp(make_ctx(client, chat_id=555), ["https://example.com/a.jpg"])
+    assert client.uploads == []
+
+    async def ok(file=None):
+        file.write(b"img")
+
+    replied.download_media = ok
+    await selfedit.cmd_pfp(make_ctx(client, chat_id=555, reply=replied), [])
+    assert client.calls == ["UploadProfilePhotoRequest"]
+    assert client.sent[-1] == (555, "pfp updated")
+
+
+class AvClient(SavedClient):
+    def __init__(self, entities=None, data=b"img"):
+        super().__init__(entities)
+        self.data = data
+        self.files = []
+
+    async def download_profile_photo(self, entity, file=None):
+        if self.data:
+            file.write(self.data)
+            return "x"
+        return None
+
+    async def send_file(self, chat, file, **kwargs):
+        self.files.append((chat, kwargs.get("caption"), kwargs))
+        return SimpleNamespace(id=1)
+
+
+@pytest.mark.asyncio
+async def test_av_caption_is_escaped_html():
+    from commands import selfedit
+
+    user = User(id=42, first_name="Ann__B", last_name="<C> & D")
+    client = AvClient({555: user, "@ann": user})
+    await selfedit.cmd_av(make_ctx(client, chat_id=555, user_target=True), [])
+    chat, caption, kwargs = client.files[0]
+    assert chat == 555
+    assert kwargs["parse_mode"] == "html"
+    assert caption == "Ann__B &lt;C&gt; &amp; D (42)"
+
+    client = AvClient({555: user}, data=b"")
+    with pytest.raises(ValueError, match="has no profile photo$"):
+        await selfedit.cmd_av(make_ctx(client, chat_id=555, user_target=True), [])
+    assert client.files == []
+
+
+class NameClient(SavedClient):
+    def __init__(self, err=None):
+        super().__init__()
+        self.err = err
+        self.reqs = []
+
+    async def __call__(self, req):
+        self.reqs.append((req.first_name, req.last_name))
+        if self.err is not None:
+            raise self.err
+        return None
+
+
+@pytest.mark.asyncio
+async def test_name_invalid_gets_clean_error():
+    from telethon.errors import FirstNameInvalidError
+    from commands import selfedit
+
+    client = NameClient(FirstNameInvalidError(request=None))
+    with pytest.raises(ValueError, match="^telegram rejected that name"):
+        await selfedit.cmd_name(make_ctx(client, chat_id=555), ["x" * 100])
+    assert client.sent == []
+
+    client = NameClient()
+    await selfedit.cmd_name(make_ctx(client, chat_id=555), ["Ann", "B", "C"])
+    assert client.reqs == [("Ann", "B C")]
+    assert client.sent == [(555, "name updated")]
+
+
+@pytest.mark.asyncio
+async def test_reminder_ticker_keeps_text_literal(tmp_db, monkeypatch):
+    import commands.personal as personal
+
+    conn = db()
+    conn.execute(
+        "INSERT INTO reminders(text, due_at, chat_id, created_at, fired) VALUES (?, ?, ?, ?, 0)",
+        ("call __mom__ [x](http://a)", int(time.time()) - 5, None, int(time.time())),
+    )
+    conn.commit()
+    client = SavedClient()
+    await _run_ticker_once(personal.reminder_ticker, SimpleNamespace(client=client), monkeypatch)
+    assert client.sent == [("me", "⏰ REMINDER #1: call __mom__ [x](http://a)")]
+    assert client.sent_kwargs[-1]["parse_mode"] is None
+
+
+@pytest.mark.asyncio
+async def test_sched_ticker_keeps_text_literal(tmp_db, monkeypatch):
+    import commands.personal as personal
+
+    conn = db()
+    conn.execute(
+        "INSERT INTO scheduled_messages(chat_id, text, due_at, created_at, fired) VALUES (?, ?, ?, ?, 0)",
+        (-100777, "post __later__ [x](http://a)", int(time.time()) - 5, int(time.time())),
+    )
+    conn.commit()
+    group = make_supergroup()
+    client = SavedClient({-100777: group})
+    await _run_ticker_once(personal.sched_ticker, SimpleNamespace(client=client), monkeypatch)
+    assert client.sent == [(group, "post __later__ [x](http://a)")]
+    assert client.sent_kwargs[-1]["parse_mode"] is None

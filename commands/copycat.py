@@ -39,13 +39,20 @@ async def cmd_copycat(ctx: Ctx, args: list[str]) -> None:
         if not targets:
             await ctx.out("(copycat targets: none)")
             return
-        await ctx.out("copycat targets: " + ", ".join(str(t) for t in sorted(targets)))
+        ids = sorted(targets)
+        if ctx.source == "cli":
+            await ctx.out("copycat targets: " + ", ".join(str(t) for t in ids))
+            return
+        listed = ", ".join(f"<code>{t}</code>" for t in ids)
+        await ctx.out(f"<b>copycat targets</b> ({len(ids)}): {listed}", parse_mode="html")
         return
     if sub == "on":
         if len(args) < 2 and ctx.event is None:
             raise ValueError("usage: copycat on <user_id>")
         token = args[1] if len(args) > 1 else None
         user = await resolve_user(ctx, token)
+        if token is None and ctx.me is not None and int(user.id) == int(ctx.me.id):
+            raise ValueError("reply to a user or pass @user/id")
         targets.add(int(user.id))
         _save_targets(targets)
         await ctx.out(f"copying user {user.id}")
@@ -91,7 +98,7 @@ async def maybe_mirror(client, event, me, prefix: str = "$") -> None:
     _last_reply_at[chat_id] = now
     await asyncio.sleep(0.4)
     try:
-        await send_text(client, chat_id, content)
+        await send_text(client, chat_id, content, parse_mode=None)
         _last_mirrored[chat_id] = content
     except Exception:
         _last_reply_at.pop(chat_id, None)

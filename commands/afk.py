@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import time
 from dataclasses import dataclass, field
 
@@ -65,12 +66,25 @@ async def cmd_afk(ctx: Ctx, args: list[str]) -> None:
         await ctx.out("AFK off")
         return
     if args and args[0].lower() == "status":
-        await ctx.out(f"AFK {'on' if _state.enabled else 'off'}  cooldown={_state.cooldown}s  msg={_state.message!r}")
+        if ctx.source == "cli":
+            await ctx.out(f"AFK {'on' if _state.enabled else 'off'}  cooldown={_state.cooldown}s  msg={_state.message!r}")
+            return
+        e = html.escape
+        await ctx.out(
+            f"<b>AFK</b> {'on' if _state.enabled else 'off'}\n"
+            f"<b>cooldown:</b> {_state.cooldown}s\n"
+            f"<b>message:</b> {e(_state.message)}",
+            parse_mode="html",
+        )
         return
     if args and args[0].lower() == "cooldown":
         if len(args) < 2:
             raise ValueError("usage: afk cooldown <seconds>")
-        _state.cooldown = max(30, int(args[1]))
+        try:
+            secs = int(args[1])
+        except ValueError:
+            raise ValueError("usage: afk cooldown <seconds>")
+        _state.cooldown = max(30, secs)
         _save()
         await ctx.out(f"AFK cooldown {_state.cooldown}s")
         return
@@ -79,7 +93,10 @@ async def cmd_afk(ctx: Ctx, args: list[str]) -> None:
     if reason and reason.lower() not in {"on", "enable"}:
         _state.message = reason
     _save()
-    await ctx.out(f"AFK on. message: {_state.message!r}")
+    if ctx.source == "cli":
+        await ctx.out(f"AFK on. message: {_state.message!r}")
+        return
+    await ctx.out(f"<b>AFK on</b>\n<b>message:</b> {html.escape(_state.message)}", parse_mode="html")
 
 
 def _mentioned(event, me) -> bool:
@@ -120,13 +137,13 @@ async def maybe_auto_reply(client, event, me) -> None:
         return
     _remember(sender_id, now)
     try:
-        await send_text(client, event.chat_id, _state.message)
+        await send_text(client, event.chat_id, _state.message, parse_mode=None)
     except Exception:
         _state.last_reply.pop(sender_id, None)
 
 
 def _reg():
-    register(Command("afk", cmd_afk, "personal", "afk [reason|off|status]", "auto-reply on DM/mention with cooldown"))
+    register(Command("afk", cmd_afk, "personal", "afk [reason|off|status|cooldown <seconds>]", "auto-reply on DM/mention with cooldown"))
 
 
 _reg()

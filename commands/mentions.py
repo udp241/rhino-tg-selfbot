@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import time
 
 from utils.db import db, kv_get, kv_set
@@ -19,6 +20,7 @@ async def cmd_mentions(ctx: Ctx, args: list[str]) -> None:
     if not args:
         args = ["list"]
     sub, *rest = args
+    sub = sub.lower()
     if sub == "notify":
         if not rest or rest[0] == "status":
             await ctx.out(f"mention notify: {'ON' if notify_enabled() else 'OFF'}")
@@ -45,8 +47,18 @@ async def cmd_mentions(ctx: Ctx, args: list[str]) -> None:
         if not rows:
             await ctx.out("(no mentions logged)")
             return
-        lines = [f"#{r['id']}  [{r['chat_name']}] {r['sender_name']}: {(r['content'] or '')[:80]}" for r in rows]
-        await ctx.out("\n".join(lines))
+        if ctx.source == "cli":
+            lines = [f"#{r['id']}  [{r['chat_name']}] {r['sender_name']}: {(r['content'] or '')[:80]}" for r in rows]
+            await ctx.out("\n".join(lines))
+            return
+        e = html.escape
+        lines = [f"<b>mentions</b> ({len(rows)})", ""]
+        for r in rows:
+            lines.append(
+                f"<code>#{r['id']}</code> <b>[{e(r['chat_name'] or '')}]</b> "
+                f"{e(r['sender_name'] or '')}: {e((r['content'] or '')[:80])}"
+            )
+        await ctx.out("\n".join(lines), parse_mode="html")
         return
     if sub == "clear":
         conn = db()
@@ -57,10 +69,16 @@ async def cmd_mentions(ctx: Ctx, args: list[str]) -> None:
     if sub == "dismiss":
         if not rest:
             raise ValueError("usage: mentions dismiss <id>")
+        token = rest[0].lstrip("#")
+        if not token.isdigit():
+            raise ValueError("usage: mentions dismiss <id>")
+        mid = int(token)
         conn = db()
-        conn.execute("UPDATE mentions SET dismissed=1 WHERE id=?", (int(rest[0]),))
+        cur = conn.execute("UPDATE mentions SET dismissed=1 WHERE id=? AND dismissed=0", (mid,))
         conn.commit()
-        await ctx.out(f"dismissed mention #{rest[0]}")
+        if not cur.rowcount:
+            raise ValueError(f"no mention #{mid}")
+        await ctx.out(f"dismissed mention #{mid}")
         return
     raise ValueError("usage: mentions <list|clear|dismiss|notify>")
 
@@ -99,13 +117,13 @@ async def maybe_log_mention(client, event, me) -> None:
             f"{display_name(sender) if sender else event.sender_id}: {text}"
         )
         try:
-            await send_text(client, "me", note)
+            await send_text(client, "me", note, parse_mode=None)
         except Exception:
             pass
 
 
 def _reg():
-    register(Command("mentions", cmd_mentions, "personal", "mentions [list|clear|notify]", "log & optional notify of @mentions"))
+    register(Command("mentions", cmd_mentions, "personal", "mentions [list|clear|dismiss|notify]", "log & optional notify of @mentions"))
 
 
 _reg()

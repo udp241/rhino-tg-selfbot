@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import time
 from typing import Any, Optional
 
@@ -52,6 +53,7 @@ def _was_ignored(chat_id: Optional[int], mid: int) -> bool:
 def _find_cached(mid: int, chat_id: Optional[int]) -> Optional[dict]:
     if chat_id is not None:
         return _by_msg.get((chat_id, mid))
+    # private and basic group deletes have no chat id, so match on message id
     hits = [v for (_, m), v in _by_msg.items() if m == mid]
     if not hits:
         return None
@@ -133,7 +135,13 @@ async def cmd_snipe(ctx: Ctx, args: list[str]) -> None:
         print(f"  {YELLOW}sniped:{RESET} {WHITE}{entry['author']}{RESET}  {GREY}({age}s ago){RESET}")
         print(f"  {entry.get('content') or ''}")
     else:
-        await ctx.send(ctx.chat_id or cid, text)
+        e = html.escape
+        await ctx.send(
+            ctx.chat_id or cid,
+            f"<b>snipe</b> {e(str(entry['author']))} ({age}s ago)\n"
+            f"{e(entry.get('content') or '(no text)')}",
+            parse_mode="html",
+        )
 
 
 async def cmd_editsnipe(ctx: Ctx, args: list[str]) -> None:
@@ -155,8 +163,15 @@ async def cmd_editsnipe(ctx: Ctx, args: list[str]) -> None:
     )
     if ctx.source == "cli":
         info(text)
-    else:
-        await ctx.send(ctx.chat_id or cid, text)
+        return
+    e = html.escape
+    await ctx.send(
+        ctx.chat_id or cid,
+        f"<b>editsnipe</b> {e(str(entry['author']))} ({age}s ago)\n"
+        f"<b>before:</b> {e(entry.get('before') or '(empty)')}\n"
+        f"<b>after:</b> {e(entry.get('after') or '(empty)')}",
+        parse_mode="html",
+    )
 
 
 def _reg():

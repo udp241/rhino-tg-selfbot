@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import html
 import io
 from pathlib import Path
 
-from telethon.errors import AboutTooLongError
+from telethon.errors import AboutTooLongError, FirstNameInvalidError
 from telethon.tl.functions.account import UpdateProfileRequest
 from telethon.tl.functions.photos import DeletePhotosRequest, UploadProfilePhotoRequest
 
@@ -36,7 +37,10 @@ async def cmd_name(ctx: Ctx, args: list[str]) -> None:
         raise ValueError("usage: name <first> [last]")
     first = args[0]
     last = " ".join(args[1:]) if len(args) > 1 else ""
-    await call_with_flood_wait(ctx.client, UpdateProfileRequest(first_name=first, last_name=last))
+    try:
+        await call_with_flood_wait(ctx.client, UpdateProfileRequest(first_name=first, last_name=last))
+    except FirstNameInvalidError:
+        raise ValueError("telegram rejected that name, keep first and last under 64 chars")
     success(f"name set: {first} {last}".strip())
     if ctx.source == "prefix":
         await ctx.out("name updated")
@@ -50,13 +54,20 @@ async def cmd_pfp(ctx: Ctx, args: list[str]) -> None:
         if photos:
             await call_with_flood_wait(ctx.client, DeletePhotosRequest(id=list(photos)))
         success("profile photo cleared")
+        if ctx.source == "prefix":
+            await ctx.out("pfp cleared" if photos else "no profile photo to clear")
         return
     if args:
         candidate = Path(args[0]).expanduser()
         if candidate.exists():
             path = str(candidate)
         elif args[0].startswith("http://") or args[0].startswith("https://"):
-            data = await get_bytes(args[0])
+            try:
+                data = await get_bytes(args[0])
+            except Exception:
+                raise ValueError("could not download that image")
+            if not data:
+                raise ValueError("could not download that image")
         else:
             raise ValueError("usage: pfp <path_or_url>  or reply to a photo")
     else:
@@ -66,6 +77,8 @@ async def cmd_pfp(ctx: Ctx, args: list[str]) -> None:
         buf = io.BytesIO()
         await call_with_flood_wait(replied.download_media, file=buf)
         data = buf.getvalue()
+        if not data:
+            raise ValueError("could not download the replied media")
     if data is not None:
         buf = io.BytesIO(data)
         buf.name = "pfp.jpg"
@@ -84,12 +97,12 @@ async def cmd_av(ctx: Ctx, args: list[str]) -> None:
     user = await resolve_user(ctx, token)
     data = await download_profile_bytes(ctx.client, user)
     if not data:
-        raise RuntimeError(f"{user_label(user)} has no profile photo")
+        raise ValueError(f"{user_label(user)} has no profile photo")
     target = chat_ref if chat_ref is not None else ctx.chat_id
     buf = io.BytesIO(data)
     buf.name = f"av_{user.id}.jpg"
     if target is not None:
-        await ctx.send(target, file=buf, text=user_label(user))
+        await ctx.send(target, file=buf, text=html.escape(user_label(user)), parse_mode="html")
         if ctx.source == "cli":
             print(f"sent avatar of {user_label(user)}")
     else:
@@ -102,7 +115,7 @@ async def cmd_av(ctx: Ctx, args: list[str]) -> None:
 def _reg():
     register(Command("bio", cmd_bio, "selfedit", "bio <text>", "set your bio"))
     register(Command("name", cmd_name, "selfedit", "name <first> [last]", "set your name"))
-    register(Command("pfp", cmd_pfp, "selfedit", "pfp <path_or_reply>", "set profile photo"))
+    register(Command("pfp", cmd_pfp, "selfedit", "pfp <path|url|clear> or reply to a photo", "set or clear profile photo"))
     register(Command("av", cmd_av, "selfedit", "av [user]", "fetch a user's profile photo", needs_chat=True, user_target=True))
 
 
