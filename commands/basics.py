@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import html
+
 from utils.branding import CYAN_DIM, GREEN, GREY, RESET, WHITE, info, success
 from utils.tg import display_name, entity_kind, peer_id_of, resolve_entity, send_text
 
@@ -30,17 +32,23 @@ async def cmd_chats(ctx: Ctx, args: list[str]) -> None:
     rows = []
     async for dialog in ctx.client.iter_dialogs(limit=limit):
         kind = entity_kind(dialog.entity)
-        mark = "*" if ctx.chat_id and dialog.id == ctx.chat_id else " "
-        line = f"{mark} {dialog.id:>16}  [{kind:<10}]  {dialog.name}"
-        rows.append(line)
+        current = bool(ctx.chat_id and dialog.id == ctx.chat_id)
         if ctx.source == "cli":
-            star = f"{GREEN}*{RESET}" if mark == "*" else " "
+            star = f"{GREEN}*{RESET}" if current else " "
             print(f"  {star} {GREY}{dialog.id}{RESET}  {CYAN_DIM}[{kind}]{RESET}  {dialog.name}")
+            rows.append(dialog)
+        else:
+            name = html.escape(dialog.name or "")
+            if current:
+                name = f"<b>{name}</b>"
+            rows.append(f"<code>{dialog.id}</code> {kind} - {name}")
     if ctx.source == "cli":
         info(f"{len(rows)} dialog(s)")
     else:
-        body = "dialogs:\n" + "\n".join(rows[:40])
-        await ctx.send(ctx.chat_id, body)
+        body = f"<b>dialogs</b> ({len(rows)})"
+        if rows:
+            body += "\n\n" + "\n".join(rows)
+        await ctx.send(ctx.chat_id, body, parse_mode="html")
 
 
 async def cmd_enter(ctx: Ctx, args: list[str]) -> None:

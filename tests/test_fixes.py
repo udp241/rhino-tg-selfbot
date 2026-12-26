@@ -548,3 +548,545 @@ async def test_prefix_help_command_and_unknown():
     await handler.process("help", ["nope"], chat_id=5, source="prefix")
     assert client.sent[-1][1].startswith("unknown category or command <code>nope</code>")
 
+
+@pytest.mark.asyncio
+async def test_chats_telegram_list_is_html_and_not_capped():
+    from commands.basics import cmd_chats
+
+    dialogs = [
+        SimpleNamespace(id=555, name="Tom & <Jerry>", entity=make_group(555)),
+        SimpleNamespace(id=-100777, name="super", entity=make_supergroup(777)),
+    ] + [SimpleNamespace(id=1000 + i, name=f"user{i}", entity=make_user(1000 + i)) for i in range(48)]
+
+    class DialogClient(FakeClient):
+        async def iter_dialogs(self, limit=None):
+            for d in dialogs[:limit]:
+                yield d
+
+    client = DialogClient()
+    sent_kwargs = []
+    original = client.send_message
+
+    async def send_message(chat, text, **kwargs):
+        sent_kwargs.append(kwargs)
+        return await original(chat, text, **kwargs)
+    client.send_message = send_message
+
+    await cmd_chats(make_ctx(client, chat_id=555), ["60"])
+    text = "".join(t for _, t in client.sent)
+    assert sent_kwargs[0]["parse_mode"] == "html"
+    assert text.startswith("<b>dialogs</b> (50)")
+    assert "<code>555</code> group - <b>Tom &amp; &lt;Jerry&gt;</b>" in text
+    assert "<code>-100777</code> supergroup - super" in text
+    assert text.count("<code>") == 50
+    assert "  [" not in text
+
+
+@pytest.mark.asyncio
+async def test_btc_uses_coingecko_price(monkeypatch):
+    from commands import info
+
+    urls = []
+
+    async def fake_get_json(url, **kwargs):
+        urls.append(url)
+        return {"bitcoin": {"usd": 49229, "eur": 45991.5}}
+
+    monkeypatch.setattr(info, "get_json", fake_get_json)
+    client = FakeClient()
+    await info.cmd_btc(make_ctx(client, chat_id=555), [])
+    assert urls == ["https://api.coingecko.com/api/v3/simple/price?ids=bitcoin&vs_currencies=usd,eur"]
+    assert client.sent == [(555, "Bitcoin  USD $49,229.00  •  EUR €45,991.50")]
+
+
+class InfoClient(FakeClient):
+    def __init__(self, entities=None, full=None, error=None):
+        super().__init__(entities)
+        self.full = full
+        self.error = error
+        self.requests = []
+        self.sent_kwargs = []
+
+    async def __call__(self, request):
+        self.requests.append(type(request).__name__)
+        if self.error is not None:
+            raise self.error
+        return self.full
+
+    async def send_message(self, chat, text, **kwargs):
+        self.sent_kwargs.append(kwargs)
+        return await super().send_message(chat, text, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_chatinfo_channel_is_html_and_escaped():
+    from commands import info
+
+    channel = Channel(id=777, title="Tom & <Jerry>", photo=None, date=None, megagroup=True, username="tomjerry")
+    full = SimpleNamespace(full_chat=SimpleNamespace(about="a <b> & c", participants_count=42))
+    client = InfoClient({-100777: channel}, full=full)
+    await info.cmd_chatinfo(make_ctx(client, chat_id=-100777), [])
+    assert client.requests == ["GetFullChannelRequest"]
+    assert client.sent_kwargs[0]["parse_mode"] == "html"
+    assert client.sent == [(-100777, (
+        "<b>chatinfo</b>\n\n"
+        "<b>id:</b> <code>-1000000000777</code>\n"
+        "<b>name:</b> Tom &amp; &lt;Jerry&gt;\n"
+        "<b>type:</b> supergroup\n"
+        "<b>username:</b> @tomjerry\n"
+        "<b>about:</b> a &lt;b&gt; &amp; c\n"
+        "<b>members:</b> 42"
+    ))]
+
+
+@pytest.mark.asyncio
+async def test_chatinfo_basic_group_falls_back_to_participants_count():
+    from telethon.tl.types import ChatParticipantsForbidden
+    from commands import info
+
+    group = make_group(555)
+    full = SimpleNamespace(full_chat=SimpleNamespace(
+        about=None, participants=ChatParticipantsForbidden(chat_id=555, self_participant=None),
+    ))
+    client = InfoClient({-555: group}, full=full)
+    await info.cmd_chatinfo(make_ctx(client, chat_id=-555), [])
+    text = client.sent[0][1]
+    assert client.requests == ["GetFullChatRequest"]
+    assert "<b>type:</b> group" in text
+    assert "<b>about:</b> (none)" in text
+    assert "<b>members:</b> 3" in text
+
+
+@pytest.mark.asyncio
+async def test_chatinfo_private_chat_shows_about():
+    from commands import info
+
+    user = make_user(123, "Ann <3")
+    full = SimpleNamespace(full_user=SimpleNamespace(about="hi & bye"))
+    client = InfoClient({123: user}, full=full)
+    await info.cmd_chatinfo(make_ctx(client, chat_id=123), [])
+    assert client.requests == ["GetFullUserRequest"]
+    text = client.sent[0][1]
+    assert "<b>id:</b> <code>123</code>" in text
+    assert "<b>name:</b> Ann &lt;3" in text
+    assert "<b>type:</b> user" in text
+    assert "<b>about:</b> hi &amp; bye" in text
+    assert "not a group" not in text
+
+
+@pytest.mark.asyncio
+async def test_chatinfo_full_info_error_and_cli_stay_plain(capsys):
+    from commands import info
+
+    channel = Channel(id=777, title="super", photo=None, date=None, broadcast=True)
+    client = InfoClient({-100777: channel}, error=RuntimeError("CHANNEL_PRIVATE"))
+    await info.cmd_chatinfo(make_ctx(client, chat_id=-100777), [])
+    text = client.sent[0][1]
+    assert "<b>detail:</b> (full info unavailable)" in text
+    assert "CHANNEL_PRIVATE" not in text
+
+    client = InfoClient({-100777: channel}, full=SimpleNamespace(full_chat=SimpleNamespace(about="x", participants_count=None)))
+    await info.cmd_chatinfo(make_ctx(client, chat_id=-100777, source="cli"), [])
+    out = capsys.readouterr().out
+    assert client.sent == []
+    assert "chatinfo" in out
+    assert "  type: channel" in out
+    assert "<b>" not in out
+
+
+@pytest.mark.asyncio
+async def test_eth_uses_coingecko_price(monkeypatch):
+    from commands import info
+
+    urls = []
+
+    async def fake_get_json(url, **kwargs):
+        urls.append(url)
+        return {"ethereum": {"usd": 3312.4, "eur": 3095.1}}
+
+    monkeypatch.setattr(info, "get_json", fake_get_json)
+    client = FakeClient()
+    await info.cmd_eth(make_ctx(client, chat_id=555), [])
+    assert urls == ["https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd,eur"]
+    assert client.sent == [(555, "Ethereum  USD $3,312.40  •  EUR €3,095.10")]
+
+
+GOOGLE_DNS = {
+    "ip": "8.8.8.8", "success": True, "country": "United States", "region": "California",
+    "city": "San Jose", "latitude": 37.3393939, "longitude": -121.8949553,
+    "connection": {"asn": 15169, "org": "Google LLC", "isp": "Google LLC"},
+    "timezone": {"id": "America/Los_Angeles"},
+}
+
+
+@pytest.mark.asyncio
+async def test_geoip_telegram_is_html_and_escaped(monkeypatch):
+    from commands import info
+
+    urls = []
+
+    async def fake_get_json(url, **kwargs):
+        urls.append(url)
+        return dict(GOOGLE_DNS, connection={"asn": 15169, "org": "Google & <Co>", "isp": "Google LLC"})
+
+    monkeypatch.setattr(info, "get_json", fake_get_json)
+    client = InfoClient()
+    await info.cmd_geoip(make_ctx(client, chat_id=555), ["8.8.8.8"])
+    assert urls == ["https://ipwho.is/8.8.8.8"]
+    assert client.sent_kwargs[0]["parse_mode"] == "html"
+    assert client.sent == [(555, (
+        "<b>geoip</b>\n\n"
+        "<b>ip:</b> <code>8.8.8.8</code>\n"
+        "<b>country:</b> United States\n"
+        "<b>region:</b> California\n"
+        "<b>city:</b> San Jose\n"
+        "<b>isp:</b> Google LLC\n"
+        "<b>org:</b> Google &amp; &lt;Co&gt;\n"
+        "<b>asn:</b> AS15169\n"
+        "<b>timezone:</b> America/Los_Angeles\n"
+        "<b>coords:</b> 37.3393939, -121.8949553"
+    ))]
+
+
+@pytest.mark.asyncio
+async def test_geoip_cli_stays_plain_and_resolves_hostnames(monkeypatch, capsys):
+    from commands import info
+
+    urls = []
+
+    async def fake_get_json(url, **kwargs):
+        urls.append(url)
+        return GOOGLE_DNS
+
+    monkeypatch.setattr(info, "get_json", fake_get_json)
+    monkeypatch.setattr(info.socket, "gethostbyname", lambda host: "8.8.8.8")
+    client = InfoClient()
+    await info.cmd_geoip(make_ctx(client, chat_id=555, source="cli"), ["dns.google"])
+    out = capsys.readouterr().out
+    assert urls == ["https://ipwho.is/8.8.8.8"]
+    assert "parse_mode" not in client.sent_kwargs[0]
+    assert "geoip" in out
+    assert "  ip: 8.8.8.8" in out
+    assert "  asn: AS15169" in out
+    assert "<b>" not in out
+
+
+@pytest.mark.asyncio
+async def test_geoip_reports_failed_lookups(monkeypatch):
+    from commands import info
+
+    async def fake_get_json(url, **kwargs):
+        return {"ip": "999.999.999.999", "success": False, "message": "Invalid IP address"}
+
+    def fail_resolve(host):
+        raise OSError("getaddrinfo failed")
+
+    monkeypatch.setattr(info, "get_json", fake_get_json)
+    client = InfoClient()
+    with pytest.raises(ValueError, match="Invalid IP address"):
+        await info.cmd_geoip(make_ctx(client, chat_id=555), ["999.999.999.999"])
+    monkeypatch.setattr(info.socket, "gethostbyname", fail_resolve)
+    with pytest.raises(ValueError, match="could not resolve nope.invalid"):
+        await info.cmd_geoip(make_ctx(client, chat_id=555), ["nope.invalid"])
+    with pytest.raises(ValueError, match="usage: geoip"):
+        await info.cmd_geoip(make_ctx(client, chat_id=555), [])
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_mac_telegram_is_html_and_escaped(monkeypatch):
+    from commands import info
+
+    urls = []
+
+    async def fake_get_text(url, **kwargs):
+        urls.append(url)
+        return "Ayecom Technology Co., Ltd. & <Sons>\n"
+
+    monkeypatch.setattr(info, "get_text", fake_get_text)
+    client = InfoClient()
+    await info.cmd_mac(make_ctx(client, chat_id=555), ["00-1A-2B-3C-4D-5E"])
+    assert urls == ["https://api.macvendors.com/00-1A-2B-3C-4D-5E"]
+    assert client.sent_kwargs[0]["parse_mode"] == "html"
+    assert client.sent == [(555, (
+        "<b>mac</b>\n\n"
+        "<b>addr:</b> <code>00-1A-2B-3C-4D-5E</code>\n"
+        "<b>vendor:</b> Ayecom Technology Co., Ltd. &amp; &lt;Sons&gt;"
+    ))]
+
+
+@pytest.mark.asyncio
+async def test_mac_cli_stays_plain_and_accepts_common_formats(monkeypatch, capsys):
+    from commands import info
+
+    urls = []
+
+    async def fake_get_text(url, **kwargs):
+        urls.append(url)
+        return "Cumulus Networks, inc"
+
+    monkeypatch.setattr(info, "get_text", fake_get_text)
+    client = InfoClient()
+    for addr in ["44:38:39:ff:ef:57", "44-38-39-FF-EF-57", "4438.39FF.EF57", "443839", "443839ffef57", "443839FFEFFF"]:
+        await info.cmd_mac(make_ctx(client, chat_id=555, source="cli"), [addr])
+    out = capsys.readouterr().out
+    assert urls[-1] == "https://api.macvendors.com/443839FFEFFF"
+    assert len(urls) == 6
+    assert "parse_mode" not in client.sent_kwargs[0]
+    assert "mac\n  addr: 44:38:39:ff:ef:57\n  vendor: Cumulus Networks, inc" in out
+    assert "<b>" not in out
+
+
+@pytest.mark.asyncio
+async def test_mac_reports_unknown_rate_limited_and_invalid(monkeypatch):
+    from commands import info
+
+    status = {"code": 404}
+
+    async def fake_get_text(url, **kwargs):
+        raise RuntimeError(f"GET {url} returned {status['code']}")
+
+    monkeypatch.setattr(info, "get_text", fake_get_text)
+    client = InfoClient()
+    ctx = make_ctx(client, chat_id=555)
+    with pytest.raises(ValueError, match="^no vendor found for 02:00:00:00:00:01$"):
+        await info.cmd_mac(ctx, ["02:00:00:00:00:01"])
+    status["code"] = 429
+    with pytest.raises(ValueError, match="^mac lookup rate limited, try again in a second$"):
+        await info.cmd_mac(ctx, ["44:38:39:ff:ef:57"])
+    status["code"] = 500
+    with pytest.raises(RuntimeError, match="returned 500"):
+        await info.cmd_mac(ctx, ["44:38:39:ff:ef:57"])
+    with pytest.raises(ValueError, match="invalid mac address: hello"):
+        await info.cmd_mac(ctx, ["hello"])
+    with pytest.raises(ValueError, match="invalid mac address: 44:38:39:ff:zz:57"):
+        await info.cmd_mac(ctx, ["44:38:39:ff:zz:57"])
+    with pytest.raises(ValueError, match="usage: mac"):
+        await info.cmd_mac(ctx, [])
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_whois_telegram_is_html_and_escaped():
+    from datetime import datetime, timezone
+    from telethon.tl.types import UserProfilePhoto, UserStatusOffline
+    from commands import info
+
+    user = User(
+        id=123, first_name="Ann <3", last_name="& Co", premium=True, verified=True,
+        photo=UserProfilePhoto(photo_id=1, dc_id=4),
+        status=UserStatusOffline(was_online=datetime(2026, 12, 25, 18, 30, tzinfo=timezone.utc)),
+    )
+    full = SimpleNamespace(full_user=SimpleNamespace(about="hi <b> & bye", common_chats_count=2), users=[user])
+    client = InfoClient({"@ann": user}, full=full)
+    await info.cmd_whois(make_ctx(client, chat_id=555, user_target=True), ["@ann"])
+    assert client.requests == ["GetFullUserRequest"]
+    assert client.sent_kwargs[0]["parse_mode"] == "html"
+    assert client.sent == [(555, (
+        "<b>whois</b>\n\n"
+        "<b>id:</b> <code>123</code>\n"
+        "<b>name:</b> Ann &lt;3 &amp; Co\n"
+        "<b>username:</b> (none)\n"
+        "<b>bot:</b> False\n"
+        "<b>premium:</b> True\n"
+        "<b>scam:</b> False\n"
+        "<b>fake:</b> False\n"
+        "<b>verified:</b> True\n"
+        "<b>status:</b> offline, last seen 2026-12-25 18:30\n"
+        "<b>dc:</b> 4\n"
+        "<b>common chats:</b> 2\n"
+        "<b>bio:</b> hi &lt;b&gt; &amp; bye"
+    ))]
+
+
+@pytest.mark.asyncio
+async def test_whois_uses_collectible_username_and_profile_delegates():
+    from telethon.tl.types import Username
+    from commands import info
+
+    cached = User(id=123, first_name="Ann")
+    fresh = User(id=123, first_name="Ann", usernames=[
+        Username(username="old", active=False),
+        Username(username="ann_nft", active=True),
+    ])
+    full = SimpleNamespace(full_user=SimpleNamespace(about=None, common_chats_count=0), users=[fresh])
+    client = InfoClient({"@ann_nft": cached}, full=full)
+    await info.cmd_profile(make_ctx(client, chat_id=555, user_target=True), ["@ann_nft"])
+    text = client.sent[0][1]
+    assert "<b>username:</b> @ann_nft" in text
+    assert "<b>bio:</b> (none)" in text
+    assert "<b>common chats:</b> 0" in text
+
+
+@pytest.mark.asyncio
+async def test_whois_full_user_error_falls_back_and_rejects_non_users():
+    from commands import info
+
+    user = make_user(123, "Ann")
+    client = InfoClient({123: user}, error=RuntimeError("USER_ID_INVALID"))
+    await info.cmd_whois(make_ctx(client, chat_id=123, user_target=True), [])
+    text = client.sent[0][1]
+    assert "<b>id:</b> <code>123</code>" in text
+    assert "<b>detail:</b> (full info unavailable)" in text
+    assert "USER_ID_INVALID" not in text
+    assert "bio" not in text
+
+    client = InfoClient({"@super": make_supergroup(777)})
+    with pytest.raises(ValueError, match="^that is not a user$"):
+        await info.cmd_whois(make_ctx(client, chat_id=555, user_target=True), ["@super"])
+    assert client.sent == []
+    assert client.requests == []
+
+
+@pytest.mark.asyncio
+async def test_whois_cli_stays_plain(capsys):
+    from telethon.tl.types import UserStatusRecently
+    from commands import info
+
+    user = User(id=123, first_name="Ann", username="ann", status=UserStatusRecently())
+    full = SimpleNamespace(full_user=SimpleNamespace(about="hello", common_chats_count=1), users=[user])
+    client = InfoClient({"@ann": user}, full=full)
+    await info.cmd_whois(make_ctx(client, chat_id=555, source="cli", user_target=True), ["@ann"])
+    out = capsys.readouterr().out
+    assert client.sent == []
+    assert "whois\n  id: 123\n  name: Ann\n  username: @ann\n" in out
+    assert "  status: last seen recently\n" in out
+    assert "  bio: hello" in out
+    assert "<b>" not in out
+    assert "<code>" not in out
+
+
+TORONTO_GEO = {
+    "results": [{
+        "name": "Toronto", "latitude": 43.65333, "longitude": -79.38389,
+        "country": "Canada", "admin1": "Ontario",
+    }],
+}
+
+TORONTO_WEATHER = {
+    "current_units": {"temperature_2m": "\u00b0C", "wind_speed_10m": "km/h"},
+    "current": {
+        "temperature_2m": 2.2, "apparent_temperature": -4.0,
+        "relative_humidity_2m": 69, "wind_speed_10m": 25.3, "weather_code": 2,
+    },
+}
+
+
+def fake_weather_api(urls, geo=TORONTO_GEO):
+    async def fake_get_json(url, **kwargs):
+        urls.append(url)
+        if "geocoding-api" in url:
+            return geo
+        return TORONTO_WEATHER
+    return fake_get_json
+
+
+@pytest.mark.asyncio
+async def test_weather_telegram_is_html_and_escaped(monkeypatch):
+    from commands import info
+
+    urls = []
+    geo = {"results": [dict(TORONTO_GEO["results"][0], name="Tom & <Jerry>")]}
+    monkeypatch.setattr(info, "get_json", fake_weather_api(urls, geo))
+    client = InfoClient()
+    await info.cmd_weather(make_ctx(client, chat_id=555), ["New", "York"])
+    assert urls == [
+        "https://geocoding-api.open-meteo.com/v1/search?name=New%20York&count=1&language=en&format=json",
+        "https://api.open-meteo.com/v1/forecast?latitude=43.65333&longitude=-79.38389"
+        "&current=temperature_2m,apparent_temperature,relative_humidity_2m,wind_speed_10m,weather_code"
+        "&timezone=auto",
+    ]
+    assert client.sent_kwargs[0]["parse_mode"] == "html"
+    assert client.sent == [(555, (
+        "<b>weather</b> <code>Tom &amp; &lt;Jerry&gt;, Ontario, Canada</code>\n"
+        "\n"
+        "<b>sky:</b> partly cloudy\n"
+        "<b>temp:</b> 2.2\u00b0C\n"
+        "<b>feels like:</b> -4.0\u00b0C\n"
+        "<b>humidity:</b> 69%\n"
+        "<b>wind:</b> 25.3 km/h"
+    ))]
+
+
+@pytest.mark.asyncio
+async def test_weather_cli_stays_plain(monkeypatch, capsys):
+    from commands import info
+
+    monkeypatch.setattr(info, "get_json", fake_weather_api([]))
+    client = InfoClient()
+    await info.cmd_weather(make_ctx(client, chat_id=555, source="cli"), ["Toronto"])
+    out = capsys.readouterr().out
+    assert "weather: Toronto, Ontario, Canada" in out
+    assert "sky: partly cloudy" in out
+    assert "feels like: -4.0\u00b0C" in out
+    assert "<b>" not in out
+    assert "parse_mode" not in client.sent_kwargs[0]
+
+
+@pytest.mark.asyncio
+async def test_weather_unknown_city_and_missing_args(monkeypatch):
+    from commands import info
+
+    urls = []
+    monkeypatch.setattr(info, "get_json", fake_weather_api(urls, {"generationtime_ms": 0.1}))
+    ctx = make_ctx(InfoClient(), chat_id=555)
+    with pytest.raises(ValueError, match="no city found for zzzzqqqxx"):
+        await info.cmd_weather(ctx, ["zzzzqqqxx"])
+    assert len(urls) == 1
+    with pytest.raises(ValueError, match="usage: weather"):
+        await info.cmd_weather(ctx, [])
+
+
+@pytest.mark.asyncio
+async def test_shorten_tinyurl_and_clean_errors(monkeypatch):
+    from commands import info
+
+    async def ok(url):
+        return "https://tinyurl.com/abc123\n"
+
+    monkeypatch.setattr(info, "get_text", ok)
+    client = InfoClient()
+    await info.cmd_shorten(make_ctx(client, chat_id=555), ["https://example.com"])
+    assert client.sent == [(555, "https://tinyurl.com/abc123")]
+
+    async def bad(url):
+        raise RuntimeError(f"GET {url} returned 400")
+
+    monkeypatch.setattr(info, "get_text", bad)
+    with pytest.raises(ValueError, match="could not shorten not"):
+        await info.cmd_shorten(make_ctx(InfoClient(), chat_id=555), ["not"])
+
+    async def junk(url):
+        return "Error"
+
+    monkeypatch.setattr(info, "get_text", junk)
+    with pytest.raises(ValueError, match="could not shorten"):
+        await info.cmd_shorten(make_ctx(InfoClient(), chat_id=555), ["https://example.com"])
+
+
+@pytest.mark.asyncio
+async def test_translate_result_and_bad_language(monkeypatch):
+    from commands import info
+
+    urls = []
+
+    async def ok(url, **kwargs):
+        urls.append(url)
+        return {"responseData": {"translatedText": "Salut &amp; bonjour"}, "responseStatus": 200}
+
+    monkeypatch.setattr(info, "get_json", ok)
+    client = InfoClient()
+    await info.cmd_translate(make_ctx(client, chat_id=555), ["fr", "hello", "world"])
+    assert urls == ["https://api.mymemory.translated.net/get?q=hello%20world&langpair=en|fr"]
+    assert client.sent == [(555, "[en -> fr] Salut & bonjour")]
+
+    async def bad(url, **kwargs):
+        return {
+            "responseData": {"translatedText": "'ZZ' IS AN INVALID TARGET LANGUAGE"},
+            "responseDetails": "'ZZ' IS AN INVALID TARGET LANGUAGE",
+            "responseStatus": "403",
+        }
+
+    monkeypatch.setattr(info, "get_json", bad)
+    with pytest.raises(ValueError, match="could not translate from en to zz"):
+        await info.cmd_translate(make_ctx(InfoClient(), chat_id=555), ["zz", "hello"])
