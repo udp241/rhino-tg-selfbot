@@ -55,9 +55,10 @@ def decode_text(text: str, scheme: str = "base64") -> str:
     scheme = scheme.lower()
     payload = text.strip()
     if scheme in {"base64", "b64"}:
+        payload = re.sub(r"\s+", "", payload)
         payload += "=" * (-len(payload) % 4)
         try:
-            return base64.b64decode(payload).decode("utf-8", errors="replace")
+            return base64.b64decode(payload, validate=True).decode("utf-8", errors="replace")
         except Exception as exc:
             raise ValueError(f"base64 decode failed: {exc}") from exc
     if scheme in {"hex", "base16"}:

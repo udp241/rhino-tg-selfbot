@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import random
 
 from utils.http import get_json
@@ -35,7 +36,14 @@ async def cmd_8ball(ctx: Ctx, args: list[str]) -> None:
     if not rest:
         raise ValueError("usage: 8ball [chat_id] <question...>")
     text = f"🎱 Q: {' '.join(rest)}\nA: {random.choice(_EIGHTBALL)}"
-    await _post(ctx, [str(chat_ref)] if chat_ref is not None else [], text)
+    if ctx.source == "cli":
+        print(text)
+    target = chat_ref if chat_ref is not None else ctx.chat_id
+    if ctx.client is None or target is None:
+        return
+    if ctx.source == "cli" and chat_ref is None and ctx.chat_id is None:
+        return
+    await ctx.send(target, html.escape(text, quote=False), parse_mode="html")
 
 
 async def cmd_slot(ctx: Ctx, args: list[str]) -> None:
@@ -62,14 +70,13 @@ async def cmd_minesweeper(ctx: Ctx, args: list[str]) -> None:
     bombs = {(random.randint(0, size - 1), random.randint(0, size - 1)) for _ in range(size - 1)}
     nums = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣"]
     rows = []
-    html_rows = []
+    cells = []
     for y in range(size):
         row = []
-        hrow = []
+        line = []
         for x in range(size):
             if (x, y) in bombs:
-                row.append("||💣||")
-                hrow.append("<tg-spoiler>💣</tg-spoiler>")
+                cell = "💣"
             else:
                 count = sum(
                     (x + dx, y + dy) in bombs
@@ -77,18 +84,32 @@ async def cmd_minesweeper(ctx: Ctx, args: list[str]) -> None:
                     if (dx, dy) != (0, 0)
                 )
                 cell = nums[count - 1] if count else "⬜"
-                row.append(f"||{cell}||")
-                hrow.append(f"<tg-spoiler>{cell}</tg-spoiler>")
+            row.append(f"||{cell}||")
+            line.append(cell)
         rows.append("".join(row))
-        html_rows.append("".join(hrow))
+        cells.append(line)
     plain = "Click to play:\n" + "\n".join(rows)
-    html = "Click to play:\n" + "\n".join(html_rows)
     if ctx.source == "cli":
         print(plain)
     target = chat_ref if chat_ref is not None else ctx.chat_id
-    if ctx.client is not None and target is not None and (ctx.source == "prefix" or chat_ref is not None or ctx.chat_id is not None):
-        if ctx.source == "prefix" or target is not None:
-            await ctx.send(target, html, parse_mode="html")
+    if ctx.client is None or target is None:
+        return
+    if ctx.source == "prefix" or chat_ref is not None or ctx.chat_id is not None:
+        from telethon.tl.types import MessageEntitySpoiler
+
+        from utils.tg import send_text
+
+        header = "Click to play:\n"
+        offset = len(header.encode("utf-16-le")) // 2
+        entities = []
+        for line in cells:
+            for cell in line:
+                length = len(cell.encode("utf-16-le")) // 2
+                entities.append(MessageEntitySpoiler(offset, length))
+                offset += length
+            offset += 1
+        body = header + "\n".join("".join(line) for line in cells)
+        await send_text(ctx.client, target, body, formatting_entities=entities)
 
 
 async def cmd_cat(ctx: Ctx, args: list[str]) -> None:

@@ -2312,3 +2312,680 @@ async def test_unpin_rejects_zero_and_reports_to_telegram(capsys):
     client = PinClient({-100777: make_supergroup()}, error=ChatAdminRequiredError(request=None))
     with pytest.raises(ValueError, match="you need admin rights in this chat"):
         await cmd_unpin(make_ctx(client, chat_id=-100777), ["12"])
+
+
+@pytest.mark.asyncio
+async def test_8ball_telegram_escapes_question_and_cli_stays_plain(capsys):
+    from commands.fun import cmd_8ball
+
+    client = SavedClient()
+    await cmd_8ball(make_ctx(client, chat_id=-100777), ["will", "a_b", "<b>", "*win*?"])
+    chat, text = client.sent[-1]
+    assert chat == -100777
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert text.startswith("\U0001F3B1 Q: will a_b &lt;b&gt; *win*?\nA: ")
+
+    await cmd_8ball(make_ctx(client, chat_id=-100777, source="cli"), ["ok_then"])
+    out = capsys.readouterr().out
+    assert "Q: ok_then" in out
+    assert "&lt;" not in out
+    assert len(client.sent) == 2
+
+    with pytest.raises(ValueError, match="usage: 8ball"):
+        await cmd_8ball(make_ctx(client, chat_id=-100777), [])
+
+
+@pytest.mark.asyncio
+async def test_ascii_telegram_pre_is_escaped_and_cli_stays_plain(capsys):
+    import pyfiglet
+    from telethon.extensions import html as tg_html
+    from commands.textfx_cmds import cmd_ascii
+
+    art = pyfiglet.figlet_format("x>y").rstrip()
+    assert ">" in art
+    client = SavedClient()
+    await cmd_ascii(make_ctx(client, chat_id=-100777), ["x>y"])
+    sent = client.sent[-1][1]
+    assert sent.startswith("<pre>") and sent.endswith("</pre>")
+    assert "&gt;" in sent and ">" not in sent[5:-6]
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    plain, entities = tg_html.parse(sent)
+    assert plain.lstrip(chr(0x200B)) == art
+    assert [type(e).__name__ for e in entities] == ["MessageEntityPre"]
+
+    await cmd_ascii(make_ctx(client, chat_id=-100777, source="cli"), ["x>y"])
+    out = capsys.readouterr().out
+    assert "<pre>" not in out and "&gt;" not in out
+    assert art in out
+    assert len(client.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_bold_cli_stays_plain_and_telegram_is_escaped(capsys):
+    from commands.textfx_cmds import cmd_bold
+
+    client = SavedClient()
+    await cmd_bold(make_ctx(client, chat_id=-100777), ["a_b", "<c>", "*d*"])
+    assert client.sent[-1][1] == "<b>a_b &lt;c&gt; *d*</b>"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await cmd_bold(make_ctx(client, chat_id=-100777, source="cli"), ["a_b", "<c>"])
+    out = capsys.readouterr().out
+    assert "a_b <c>" in out
+    assert "<b>" not in out and "&lt;" not in out
+    assert len(client.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_italic_cli_stays_plain_and_telegram_is_escaped(capsys):
+    from commands.textfx_cmds import cmd_italic
+
+    client = SavedClient()
+    await cmd_italic(make_ctx(client, chat_id=-100777), ["a_b", "<c>"])
+    assert client.sent[-1][1] == "<i>a_b &lt;c&gt;</i>"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await cmd_italic(make_ctx(client, chat_id=-100777, source="cli"), ["a_b", "<c>"])
+    out = capsys.readouterr().out
+    assert "a_b <c>" in out
+    assert "<i>" not in out and "&lt;" not in out
+    assert len(client.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_code_cli_stays_plain_and_telegram_is_escaped(capsys):
+    from commands.textfx_cmds import cmd_code
+
+    client = SavedClient()
+    await cmd_code(make_ctx(client, chat_id=-100777), ["a_b", "<c>"])
+    assert client.sent[-1][1] == "<code>a_b &lt;c&gt;</code>"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await cmd_code(make_ctx(client, chat_id=-100777, source="cli"), ["a_b", "<c>"])
+    out = capsys.readouterr().out
+    assert "a_b <c>" in out
+    assert "<code>" not in out and "&lt;" not in out
+    assert len(client.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_spoiler_uses_spoiler_entity_and_cli_stays_plain(capsys):
+    from telethon.tl.types import MessageEntitySpoiler
+    from commands.textfx_cmds import cmd_spoiler
+
+    client = SavedClient()
+    await cmd_spoiler(make_ctx(client, chat_id=-100777), ["a_b", "<c>", "\U0001F600"])
+    text = "a_b <c> \U0001F600"
+    assert client.sent[-1] == (-100777, text)
+    entities = client.sent_kwargs[-1]["formatting_entities"]
+    assert len(entities) == 1 and isinstance(entities[0], MessageEntitySpoiler)
+    assert entities[0].offset == 0
+    assert entities[0].length == len(text.encode("utf-16-le")) // 2 == len(text) + 1
+
+    await cmd_spoiler(make_ctx(client, chat_id=-100777, source="cli"), ["hidden_text"])
+    out = capsys.readouterr().out
+    assert "hidden_text" in out and "tg-spoiler" not in out
+    assert len(client.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_minesweeper_telegram_cells_are_spoilers(capsys):
+    from telethon.tl.types import MessageEntitySpoiler
+    from commands.fun import cmd_minesweeper
+
+    client = SavedClient()
+    await cmd_minesweeper(make_ctx(client, chat_id=-100777), ["4"])
+    body = client.sent[-1][1]
+    assert body.startswith("Click to play:\n")
+    assert "tg-spoiler" not in body and "||" not in body
+    entities = client.sent_kwargs[-1]["formatting_entities"]
+    assert len(entities) == 16
+    raw = body.encode("utf-16-le")
+    covered = []
+    for e in entities:
+        assert isinstance(e, MessageEntitySpoiler)
+        covered.append(raw[e.offset * 2:(e.offset + e.length) * 2].decode("utf-16-le"))
+    grid = "".join(body.split("\n")[1:])
+    assert "".join(covered) == grid
+    assert all(c in {"\U0001F4A3", "\u2b1c"} or c[0].isdigit() for c in covered)
+
+    await cmd_minesweeper(make_ctx(client, chat_id=-100777, source="cli"), ["3"])
+    out = capsys.readouterr().out
+    assert "||" in out and "tg-spoiler" not in out
+    assert len(client.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_hastebin_uses_paste_rs_and_reports_failures(monkeypatch):
+    from commands import textfx_cmds
+
+    calls = []
+
+    async def fake_post(url, body, **kwargs):
+        calls.append((url, body))
+        return "https://paste.rs/abc123\n"
+
+    monkeypatch.setattr(textfx_cmds, "post_bytes", fake_post)
+    client = SavedClient()
+    await textfx_cmds.cmd_hastebin(make_ctx(client, chat_id=-100777), ["hello", "world"])
+    assert calls == [("https://paste.rs/", b"hello world")]
+    assert client.sent[-1][1] == "https://paste.rs/abc123"
+
+    async def bad_post(url, body, **kwargs):
+        raise RuntimeError("POST returned 500")
+
+    monkeypatch.setattr(textfx_cmds, "post_bytes", bad_post)
+    with pytest.raises(RuntimeError, match="^paste upload failed$"):
+        await textfx_cmds.cmd_hastebin(make_ctx(client, chat_id=-100777), ["hello"])
+
+    async def junk_post(url, body, **kwargs):
+        return "<html>nope</html>"
+
+    monkeypatch.setattr(textfx_cmds, "post_bytes", junk_post)
+    with pytest.raises(RuntimeError, match="^paste upload failed$"):
+        await textfx_cmds.cmd_hastebin(make_ctx(client, chat_id=-100777), ["hello"])
+
+
+@pytest.mark.asyncio
+async def test_encode_telegram_keeps_output_literal(capsys):
+    from commands.textfx_cmds import cmd_encode
+
+    client = SavedClient()
+    await cmd_encode(make_ctx(client, chat_id=-100777), ["rot13", "a_b", "<c>", "*d*"])
+    assert client.sent[-1][1] == "n_o &lt;p&gt; *q*"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await cmd_encode(make_ctx(client, chat_id=-100777, source="cli"), ["rot13", "a_b", "<c>"])
+    out = capsys.readouterr().out
+    assert "n_o <p>" in out and "&lt;" not in out
+    assert len(client.sent) == 2
+
+
+@pytest.mark.asyncio
+async def test_decode_telegram_literal_and_rejects_bad_base64(capsys):
+    from commands.textfx_cmds import cmd_decode
+
+    client = SavedClient()
+    await cmd_decode(make_ctx(client, chat_id=-100777), ["rot13", "n_b", "<p>"])
+    assert client.sent[-1][1] == "a_o &lt;c&gt;"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await cmd_decode(make_ctx(client, chat_id=-100777), ["aGVsbG8"])
+    assert client.sent[-1][1] == "hello"
+
+    with pytest.raises(ValueError, match="base64 decode failed"):
+        await cmd_decode(make_ctx(client, chat_id=-100777), ["!!!"])
+    assert len(client.sent) == 2
+
+    await cmd_decode(make_ctx(client, chat_id=-100777, source="cli"), ["rot13", "n_b"])
+    out = capsys.readouterr().out
+    assert "a_o" in out
+
+
+@pytest.mark.asyncio
+async def test_leet_telegram_keeps_output_literal():
+    from commands.textfx_cmds import cmd_leet
+
+    client = SavedClient()
+    await cmd_leet(make_ctx(client, chat_id=-100777), ["hello_world", "<b>"])
+    assert client.sent[-1][1] == "h3ll0_w0rld &lt;b&gt;"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+@pytest.mark.asyncio
+async def test_devowel_telegram_keeps_output_literal():
+    from commands.textfx_cmds import cmd_devowel
+
+    client = SavedClient()
+    await cmd_devowel(make_ctx(client, chat_id=-100777), ["hello_world", "<b>", "__x__"])
+    assert client.sent[-1][1] == "hll_wrld &lt;b&gt; __x__"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+@pytest.mark.asyncio
+async def test_reverse_telegram_keeps_output_literal():
+    from commands.textfx_cmds import cmd_reverse
+
+    client = SavedClient()
+    await cmd_reverse(make_ctx(client, chat_id=-100777), ["a_b", "<c>", "*d*"])
+    assert client.sent[-1][1] == "*d* &gt;c&lt; b_a"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+@pytest.mark.asyncio
+async def test_mock_telegram_keeps_output_literal():
+    from commands.textfx_cmds import cmd_mock
+
+    client = SavedClient()
+    await cmd_mock(make_ctx(client, chat_id=-100777), ["hello_world", "<b>"])
+    assert client.sent[-1][1] == "hElLo_WoRlD &lt;b&gt;"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+
+@pytest.mark.asyncio
+async def test_spam_count_validation_and_literal_text(monkeypatch):
+    import commands.bulk as bulk
+
+    monkeypatch.setattr(bulk, "pace", _no_pace)
+    group = make_supergroup()
+    client = SavedClient({-100777: group})
+    ctx = make_ctx(client, chat_id=-100777)
+    await bulk.cmd_spam(ctx, ["2", "hi", "__all__", "--here"])
+    assert client.sent == [(group, "hi __all__ --here")] * 2
+    assert all(k["parse_mode"] is None for k in client.sent_kwargs)
+
+    for bad in (["abc", "hi"], ["0", "hi"], ["-100777", "-3", "hi"]):
+        with pytest.raises(ValueError):
+            await bulk.cmd_spam(make_ctx(client, chat_id=-100777), bad)
+
+
+@pytest.mark.asyncio
+async def test_spam_reports_total_failure(monkeypatch):
+    import commands.bulk as bulk
+
+    monkeypatch.setattr(bulk, "pace", _no_pace)
+    group = make_supergroup()
+    client = SavedClient({-100777: group})
+
+    async def blocked(chat, text, **kwargs):
+        raise PeerFloodError(request=None)
+
+    client.send_message = blocked
+    with pytest.raises(PeerFloodError):
+        await bulk.cmd_spam(make_ctx(client, chat_id=-100777), ["3", "hi"])
+
+
+@pytest.mark.asyncio
+async def test_flood_count_validation(monkeypatch):
+    import commands.bulk as bulk
+    from utils.textfx import FLOOD_BODY
+
+    monkeypatch.setattr(bulk, "pace", _no_pace)
+    group = make_supergroup()
+    client = SavedClient({-100777: group})
+    await bulk.cmd_flood(make_ctx(client, chat_id=-100777), ["3"])
+    assert client.sent == [(group, FLOOD_BODY)] * 3
+
+    for bad in (["abc"], ["0"], ["-100777", "0"]):
+        with pytest.raises(ValueError, match="usage: flood"):
+            await bulk.cmd_flood(make_ctx(client, chat_id=-100777), bad)
+
+
+@pytest.mark.asyncio
+async def test_flood_reports_total_failure(monkeypatch):
+    import commands.bulk as bulk
+
+    monkeypatch.setattr(bulk, "pace", _no_pace)
+    client = SavedClient({-100777: make_supergroup()})
+
+    async def blocked(chat, text, **kwargs):
+        raise PeerFloodError(request=None)
+
+    client.send_message = blocked
+    with pytest.raises(PeerFloodError):
+        await bulk.cmd_flood(make_ctx(client, chat_id=-100777), ["3"])
+
+
+@pytest.mark.asyncio
+async def test_hidemention_keeps_text_literal():
+    import commands.bulk as bulk
+    from utils.textfx import hide_mention
+
+    group = make_supergroup()
+    client = SavedClient({-100777: group})
+    await bulk.cmd_hidemention(make_ctx(client, chat_id=-100777), ["__see__", "|", "secret"])
+    assert client.sent == [(group, hide_mention("__see__", "secret"))]
+    assert client.sent_kwargs[-1]["parse_mode"] is None
+
+
+@pytest.mark.asyncio
+async def test_fakeaddress_count_validation():
+    import commands.bulk as bulk
+
+    group = make_supergroup()
+    client = SavedClient({-100777: group})
+    await bulk.cmd_fakeaddress(make_ctx(client, chat_id=-100777), ["3"])
+    assert len(client.sent[-1][1].splitlines()) == 3
+
+    for bad in (["abc"], ["0"]):
+        with pytest.raises(ValueError, match="usage: fakeaddress"):
+            await bulk.cmd_fakeaddress(make_ctx(client, chat_id=-100777), bad)
+
+
+@pytest.mark.asyncio
+async def test_mashnames_keeps_text_literal():
+    import commands.bulk as bulk
+    from utils.textfx import mash_names
+
+    group = make_supergroup()
+    client = SavedClient({-100777: group})
+    await bulk.cmd_mashnames(make_ctx(client, chat_id=-100777), ["__alpha__", "**rhino**"])
+    assert client.sent == [(group, mash_names("__alpha__", "**rhino**"))]
+    assert client.sent_kwargs[-1]["parse_mode"] is None
+
+
+@pytest.mark.asyncio
+async def test_dm_literal_text_and_telegram_reply():
+    import commands.bulk as bulk
+
+    user = make_user(42, "Ann <3")
+    client = SavedClient({-100777: make_supergroup(), "@ann": user})
+    await bulk.cmd_dm(make_ctx(client, chat_id=-100777, user_target=True), ["@ann", "hi", "__there__", "[x](http://a)"])
+    assert client.sent[0] == (user, "hi __there__ [x](http://a)")
+    assert client.sent_kwargs[0]["parse_mode"] is None
+    assert client.sent[-1] == (-100777, "dm sent to <b>Ann &lt;3</b>")
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    cli = SavedClient({"@ann": user})
+    await bulk.cmd_dm(make_ctx(cli, source="cli", user_target=True), ["@ann", "hi"])
+    assert cli.sent == [(user, "hi")]
+
+
+@pytest.mark.asyncio
+async def test_dmall_literal_text_and_telegram_summary(monkeypatch):
+    import commands.bulk as bulk
+
+    users = [make_user(10), make_user(11)]
+
+    async def fake_contacts(client):
+        return users
+
+    monkeypatch.setattr(bulk, "_contacts", fake_contacts)
+    monkeypatch.setattr(bulk, "pace", _no_pace)
+    client = SavedClient()
+    await bulk.cmd_dmall(make_ctx(client, chat_id=-100777), ["--confirm", "hi", "__all__"])
+    assert client.sent[:2] == [(users[0], "hi __all__"), (users[1], "hi __all__")]
+    assert client.sent_kwargs[0]["parse_mode"] is None
+    assert client.sent[-1] == (-100777, "dmall done: sent <b>2</b>, <b>0</b> failed")
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+@pytest.mark.asyncio
+async def test_dmall_telegram_summary_when_stopped(monkeypatch):
+    import commands.bulk as bulk
+
+    async def fake_contacts(client):
+        return [make_user(i) for i in range(10, 13)]
+
+    monkeypatch.setattr(bulk, "_contacts", fake_contacts)
+    monkeypatch.setattr(bulk, "pace", _no_pace)
+    client = SavedClient()
+
+    async def blocked(chat, text, **kwargs):
+        if chat == -100777:
+            return await SavedClient.send_message(client, chat, text, **kwargs)
+        raise PeerFloodError(request=None)
+
+    client.send_message = blocked
+    await bulk.cmd_dmall(make_ctx(client, chat_id=-100777), ["--confirm", "hi"])
+    assert client.sent[-1] == (-100777, "dmall done: sent <b>0</b>, <b>0</b> failed, stopped early")
+
+
+@pytest.mark.asyncio
+async def test_dick_telegram_escapes_name(capsys):
+    import commands.memes as memes
+
+    me = User(id=1, first_name="Ann__B", last_name="<C>")
+    client = SavedClient({-100777: make_supergroup()})
+    await memes.cmd_dick(make_ctx(client, chat_id=-100777, me=me, user_target=True), [])
+    text = client.sent[-1][1]
+    assert text.startswith("Ann__B &lt;C&gt;'s size:  8")
+    assert text.endswith("D")
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    cli = SavedClient({-100777: make_supergroup()})
+    await memes.cmd_dick(make_ctx(cli, chat_id=-100777, me=me, source="cli", user_target=True), [])
+    assert "Ann__B <C>'s size" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_fakeipban_telegram_escapes_name_and_reason():
+    import commands.memes as memes
+
+    user = User(id=42, first_name="Ann__B", last_name="<C>", username="ann_b")
+    client = SavedClient({-100777: make_supergroup(), "@ann": user})
+    await memes.cmd_fakeipban(make_ctx(client, chat_id=-100777, user_target=True), ["@ann", "__spam__", "<x>"])
+    assert client.sent[-1][1] == "Ann__B &lt;C&gt; (@ann_b) has been IP-blacklisted (__spam__ &lt;x&gt;)  [meme, not real]"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+@pytest.mark.asyncio
+async def test_action_gif_caption_is_escaped(monkeypatch):
+    import commands.memes as memes
+
+    async def fake_url(kind):
+        return f"https://cdn.example/{kind}.gif"
+
+    monkeypatch.setattr(memes, "_action_url", fake_url)
+    user = User(id=42, first_name="Ann__B", last_name="<C>", username="ann_b")
+    me = User(id=1, first_name="Me_&_I")
+    client = AvClient({-100777: make_supergroup(), "@ann": user})
+    for kind, fn in (
+        ("feed", memes.cmd_feed), ("hug", memes.cmd_hug), ("kiss", memes.cmd_kiss),
+        ("pat", memes.cmd_pat), ("slap", memes.cmd_slap), ("smug", memes.cmd_smug),
+        ("tickle", memes.cmd_tickle),
+    ):
+        await fn(make_ctx(client, chat_id=-100777, me=me, user_target=True), ["@ann"])
+        chat, caption, kwargs = client.files[-1]
+        assert caption == f"Ann__B &lt;C&gt; (@ann_b) got a {kind} from Me_&amp;_I"
+        assert kwargs["parse_mode"] == "html"
+
+
+class FryClient(AvClient):
+    async def send_file(self, chat, file, **kwargs):
+        self.files.append((chat, kwargs.get("caption"), kwargs, file.getvalue()))
+        return SimpleNamespace(id=1)
+
+
+@pytest.mark.asyncio
+async def test_fry_caption_escaped_and_bad_photo_error():
+    import io as _io
+
+    from PIL import Image
+
+    import commands.memes as memes
+
+    src = _io.BytesIO()
+    Image.new("RGB", (64, 64), (200, 40, 40)).save(src, "PNG")
+    user = User(id=42, first_name="Ann__B", last_name="<C>", username="ann_b")
+    client = FryClient({-100777: make_supergroup(), "@ann": user}, data=src.getvalue())
+    await memes.cmd_fry(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+    chat, caption, kwargs, data = client.files[0]
+    assert caption == "fried Ann__B &lt;C&gt; (@ann_b)"
+    assert kwargs["parse_mode"] == "html"
+    assert Image.open(_io.BytesIO(data)).format == "JPEG"
+
+    client = FryClient({-100777: make_supergroup(), "@ann": user}, data=b"")
+    with pytest.raises(RuntimeError, match="no profile photo to fry"):
+        await memes.cmd_fry(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+
+    client = FryClient({-100777: make_supergroup(), "@ann": user}, data=b"not an image")
+    with pytest.raises(RuntimeError, match="could not read that profile photo"):
+        await memes.cmd_fry(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+    assert client.files == []
+
+
+@pytest.mark.asyncio
+async def test_hack_animation_is_escaped_html(monkeypatch):
+    import commands.memes as memes
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(memes.asyncio, "sleep", no_sleep)
+    edits = []
+
+    class HackMsg:
+        async def edit(self, text, **kwargs):
+            edits.append((text, kwargs))
+
+    user = User(id=42, first_name="Ann__B", last_name="<C>", username="ann_b")
+    client = SavedClient({-100777: make_supergroup(), "@ann": user})
+
+    async def send_message(chat, text, **kwargs):
+        client.sent.append((chat, text))
+        client.sent_kwargs.append(kwargs)
+        return HackMsg()
+
+    client.send_message = send_message
+    await memes.cmd_hack(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+    assert client.sent[-1][1] == "--- hacking Ann__B &lt;C&gt; (@ann_b) ---"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert len(edits) == 4
+    assert edits[-1][0] == "got Ann__B &lt;C&gt; (@ann_b)'s account. ez  [joke]"
+    assert all(kw["parse_mode"] == "html" for _, kw in edits)
+
+
+@pytest.mark.asyncio
+async def test_howfemboy_user_target_stays_in_chat_and_escapes():
+    import commands.memes as memes
+
+    load_commands()
+    assert get_command("howfemboy").user_target is True
+    group = make_supergroup()
+    user = User(id=123456789, first_name="Bobby__B", last_name="<X>", username="bobby")
+    client = SavedClient({-100777: group, "@bobby": user, 123456789: user})
+    for ref in ("@bobby", "123456789"):
+        ctx = make_ctx(client, chat_id=-100777, me=make_user(1, "Me"), user_target=True)
+        await memes.cmd_howfemboy(ctx, [ref])
+        assert client.sent[-1][0] == group
+        assert client.sent[-1][1].startswith("Bobby__B &lt;X&gt; (@bobby) is ")
+        assert client.sent[-1][1].endswith("% femboy")
+        assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await memes.cmd_howfemboy(make_ctx(client, chat_id=-100777, user_target=True), ["some", "__name__"])
+    assert client.sent[-1][1].startswith("some __name__ is ")
+
+
+@pytest.mark.asyncio
+async def test_howgay_user_target_stays_in_chat_and_escapes():
+    import commands.memes as memes
+
+    load_commands()
+    assert get_command("howgay").user_target is True
+    group = make_supergroup()
+    user = User(id=123456789, first_name="Bobby__B", last_name="<X>", username="bobby")
+    client = SavedClient({-100777: group, "@bobby": user, 123456789: user})
+    for ref in ("@bobby", "123456789"):
+        ctx = make_ctx(client, chat_id=-100777, me=make_user(1, "Me"), user_target=True)
+        await memes.cmd_howgay(ctx, [ref])
+        assert client.sent[-1][0] == group
+        assert client.sent[-1][1].startswith("Bobby__B &lt;X&gt; (@bobby) is ")
+        assert client.sent[-1][1].endswith("% gay")
+        assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await memes.cmd_howgay(make_ctx(client, chat_id=-100777, user_target=True), ["some", "__name__"])
+    assert client.sent[-1][0] == group
+    assert client.sent[-1][1].startswith("some __name__ is ")
+
+
+class MashClient(SavedClient):
+    def __init__(self, entities=None, members=()):
+        super().__init__(entities)
+        self.members = list(members)
+
+    async def iter_participants(self, entity, limit=None):
+        for user in self.members:
+            yield user
+
+
+@pytest.mark.asyncio
+async def test_mashmembers_telegram_escapes_names():
+    import commands.memes as memes
+
+    members = [User(id=1, first_name="__Alpha__"), User(id=2, first_name="<Beta>")]
+    group = make_supergroup()
+    client = MashClient({-100777: group}, members)
+    await memes.cmd_mashmembers(make_ctx(client, chat_id=-100777), [])
+    assert client.sent[-1][0] == group
+    assert client.sent[-1][1] in ("__Alta&gt;", "&lt;Bepha__")
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    client = MashClient({-100777: group}, members[:1])
+    with pytest.raises(RuntimeError, match="need at least 2 members"):
+        await memes.cmd_mashmembers(make_ctx(client, chat_id=-100777), [])
+
+
+@pytest.mark.asyncio
+async def test_swat_telegram_escapes_names():
+    import commands.memes as memes
+
+    user = User(id=42, first_name="Ann__B", last_name="<C>", username="ann_b")
+    me = User(id=1, first_name="Me__&")
+    group = make_supergroup()
+    client = SavedClient({-100777: group, "@ann": user})
+    await memes.cmd_swat(make_ctx(client, chat_id=-100777, me=me, user_target=True), ["@ann"])
+    assert client.sent[-1] == (group, "Ann__B &lt;C&gt; (@ann_b) has been swatted by Me__&amp; 🚓\n[joke text only]")
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+@pytest.mark.asyncio
+async def test_tokengrab_telegram_escapes_name_and_reason():
+    import commands.memes as memes
+
+    user = User(id=42, first_name="Ann__B", last_name="<C>", username="ann_b")
+    group = make_supergroup()
+    client = SavedClient({-100777: group, "@ann": user})
+    await memes.cmd_tokengrab(make_ctx(client, chat_id=-100777, user_target=True), ["@ann", "__why__", "<x>"])
+    assert client.sent[-1] == (group, "Ann__B &lt;C&gt; (@ann_b) has been token grabbed for __why__ &lt;x&gt;  [meme, not real]")
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+class TweetClient(AvClient):
+    async def send_file(self, chat, file, **kwargs):
+        data = file.getvalue() if hasattr(file, "getvalue") else file
+        self.files.append((chat, kwargs.get("caption"), kwargs, data))
+        return SimpleNamespace(id=1)
+
+
+@pytest.mark.asyncio
+async def test_tweet_at_username_stays_in_chat_and_renders_locally():
+    import io as _io
+
+    from PIL import Image
+
+    import commands.memes as memes
+
+    load_commands()
+    assert get_command("tweet").user_target is True
+    group = make_supergroup()
+    bobby = User(id=123456789, first_name="Bobby", username="bobby")
+    client = TweetClient({-100777: group, "@bobby": bobby})
+    await memes.cmd_tweet(make_ctx(client, chat_id=-100777, user_target=True), ["@bobby", "hello", "__world__"])
+    chat, caption, kwargs, data = client.files[0]
+    assert chat == group
+    assert caption is None
+    img = Image.open(_io.BytesIO(data))
+    assert img.format == "PNG"
+    assert img.size == (960, 416)
+
+    long_client = TweetClient({-100777: group})
+    await memes.cmd_tweet(make_ctx(long_client, chat_id=-100777, user_target=True), ["bob", "word " * 60])
+    tall = Image.open(_io.BytesIO(long_client.files[0][3]))
+    assert tall.height > img.height
+
+    with pytest.raises(ValueError, match="usage: tweet"):
+        await memes.cmd_tweet(make_ctx(client, chat_id=-100777, user_target=True), ["@bobby"])
+    with pytest.raises(ValueError, match="usage: tweet"):
+        await memes.cmd_tweet(make_ctx(client, chat_id=-100777, user_target=True), ["@", "hi"])
+
+
+@pytest.mark.asyncio
+async def test_tweet_falls_back_to_escaped_text(monkeypatch):
+    import commands.memes as memes
+
+    def broken(username, text):
+        raise OSError("no font")
+
+    async def no_api(url):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(memes, "_tweet_image", broken)
+    monkeypatch.setattr(memes, "get_json", no_api)
+    group = make_supergroup()
+    client = TweetClient({-100777: group})
+    await memes.cmd_tweet(make_ctx(client, chat_id=-100777, user_target=True), ["@bob", "hi", "__there__", "<b>"])
+    assert client.files == []
+    assert client.sent[-1] == (group, "@bob: hi __there__ &lt;b&gt;")
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
