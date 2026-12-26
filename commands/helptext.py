@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import html
+
 from utils.branding import CYAN, GREEN, GREY, RESET, WHITE, YELLOW
 
-from .registry import all_commands, categories, load_commands
+from .registry import all_commands, categories, get_command, load_commands
 
 CATEGORY_TITLES = {
     "basics": "Basics / navigation",
@@ -47,48 +49,63 @@ def normalize_category(name: str) -> str | None:
     return None
 
 
-def format_help(category: str | None = None, prefix: str = "") -> str:
+def telegram_commands() -> list:
     load_commands()
-    cmds = all_commands()
-    if category:
-        resolved = normalize_category(category)
-        if not resolved:
-            valid = ", ".join(categories())
-            return f"unknown category {category!r}. valid: {valid}"
-        cmds = [c for c in cmds if c.category == resolved]
-        title = CATEGORY_TITLES.get(resolved, resolved)
-        lines = [title, ""]
-        for cmd in cmds:
-            sig = f"{prefix}{cmd.usage}"
-            lines.append(f"  {sig:<42}  {cmd.help}")
-        return "\n".join(lines)
+    return [c for c in all_commands() if not c.cli_only]
 
+
+def ordered_categories(cmds: list) -> list[str]:
+    present = {c.category for c in cmds}
+    known = [c for c in CATEGORY_TITLES if c in present]
+    return known + sorted(present - set(CATEGORY_TITLES))
+
+
+def format_command(cmd, prefix: str) -> str:
+    e = html.escape
     lines = [
-        "rhino-tg-selfbot",
-        f"Type {prefix}help <category> for one group.",
-        "Categories: " + ", ".join(categories()),
+        f"<b>{e(prefix + cmd.name)}</b> (<code>{e(cmd.category)}</code>)",
         "",
+        f"<code>{e(prefix + cmd.usage)}</code>",
+        e(cmd.help),
     ]
-    current = None
-    for cmd in cmds:
-        if cmd.category != current:
-            current = cmd.category
-            lines.append(CATEGORY_TITLES.get(current, current))
-        sig = f"{prefix}{cmd.usage}"
-        lines.append(f"  {sig:<42}  {cmd.help}")
+    if cmd.aliases:
+        lines.append("aliases: " + ", ".join(f"<code>{e(a)}</code>" for a in cmd.aliases))
     return "\n".join(lines)
 
 
+def format_help(category: str | None = None, prefix: str = "") -> str:
+    cmds = telegram_commands()
+    if not category:
+        return format_help_overview(prefix)
+
+    e = html.escape
+    resolved = normalize_category(category)
+    if resolved:
+        title = CATEGORY_TITLES.get(resolved, resolved)
+        lines = [f"<b>{e(title)}</b>", ""]
+        for cmd in cmds:
+            if cmd.category == resolved:
+                lines.append(f"<code>{e(prefix + cmd.usage)}</code> - {e(cmd.help)}")
+        return "\n".join(lines)
+
+    cmd = get_command(category.removeprefix(prefix) if prefix else category)
+    if cmd and not cmd.cli_only:
+        return format_command(cmd, prefix)
+
+    valid = ", ".join(f"<code>{e(c)}</code>" for c in ordered_categories(cmds))
+    return f"unknown category or command <code>{e(category)}</code>\ncategories: {valid}"
+
+
 def format_help_overview(prefix: str = "") -> str:
-    load_commands()
-    cmds = all_commands()
-    lines = ["rhino-tg-selfbot", ""]
-    for cat in categories():
-        names = [c.name for c in cmds if c.category == cat]
-        lines.append(f"{CATEGORY_TITLES.get(cat, cat)}: " + ", ".join(names))
-    lines.append("")
-    lines.append(f"{prefix}help <category> for usage")
-    return "\\n".join(lines)
+    cmds = telegram_commands()
+    e = html.escape
+    blocks = [f"<b>rhino-tg-selfbot</b> · <code>{len(cmds)} commands</code>"]
+    for cat in ordered_categories(cmds):
+        names = ", ".join(f"<code>{e(c.name)}</code>" for c in cmds if c.category == cat)
+        blocks.append(f"<b>{e(CATEGORY_TITLES.get(cat, cat))}</b> (<code>{e(cat)}</code>)\n{names}")
+    p = e(prefix)
+    blocks.append(f"<i>{p}help &lt;category&gt; or {p}help &lt;command&gt;</i>")
+    return "\n\n".join(blocks)
 
 
 def print_help(category: str | None = None) -> None:

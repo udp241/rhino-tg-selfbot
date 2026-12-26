@@ -171,7 +171,9 @@ async def test_prefix_help_overview_fits_and_long_output_is_chunked():
     await handler.process("help", [], chat_id=5, source="prefix")
     assert len(client.sent) == 1
     assert len(client.sent[0][1]) < 4096
-    assert "$help <category>" in client.sent[0][1]
+    assert "$help &lt;category&gt;" in client.sent[0][1]
+    assert "<code>enter</code>" not in client.sent[0][1]
+    assert "\\n" not in client.sent[0][1]
 
     client.sent.clear()
     await handler.process("help", ["memes"], chat_id=5, source="prefix")
@@ -533,3 +535,16 @@ async def test_copycat_skips_prefix_and_echo_loops(tmp_db, monkeypatch):
     await copycat.maybe_mirror(client, event("hello"), me, "$")
     assert client.sent == [(555, "hello")]
     copycat._save_targets(set())
+
+
+@pytest.mark.asyncio
+async def test_prefix_help_command_and_unknown():
+    client = FakeClient()
+    handler = CommandHandler(client=client, config={"prefix": "$"}, start_tasks=False)
+    await handler.process("help", ["ui"], chat_id=5, source="prefix")
+    assert client.sent[-1][1].startswith("<b>$whois</b> (<code>info</code>)")
+    assert "<code>userinfo</code>" in client.sent[-1][1]
+
+    await handler.process("help", ["nope"], chat_id=5, source="prefix")
+    assert client.sent[-1][1].startswith("unknown category or command <code>nope</code>")
+

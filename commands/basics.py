@@ -18,7 +18,7 @@ async def cmd_help(ctx: Ctx, args: list[str]) -> None:
         text = format_help(category, prefix=prefix)
     else:
         text = format_help_overview(prefix)
-    await ctx.send(ctx.chat_id, text)
+    await ctx.send(ctx.chat_id, text, parse_mode="html")
 
 
 async def cmd_chats(ctx: Ctx, args: list[str]) -> None:
