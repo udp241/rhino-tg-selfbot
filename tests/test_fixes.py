@@ -1822,3 +1822,493 @@ async def test_sched_ticker_keeps_text_literal(tmp_db, monkeypatch):
     await _run_ticker_once(personal.sched_ticker, SimpleNamespace(client=client), monkeypatch)
     assert client.sent == [(group, "post __later__ [x](http://a)")]
     assert client.sent_kwargs[-1]["parse_mode"] is None
+
+
+class BackupClient(SavedClient):
+    async def iter_participants(self, entity, filter=None, limit=None):
+        for user in ():
+            yield user
+
+
+@pytest.mark.asyncio
+async def test_backup_save_telegram_hides_local_path(monkeypatch, tmp_path):
+    from commands import admin
+
+    monkeypatch.setattr(admin, "BACKUPS_DIR", tmp_path / "backups")
+    group = Channel(id=777, title="Tom & <Jerry>", photo=None, date=None, megagroup=True)
+    client = BackupClient({-100777: group})
+    await admin.cmd_backup(make_ctx(client, chat_id=-100777), ["save"])
+    saved = list((tmp_path / "backups").glob("*.json"))
+    assert len(saved) == 1
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == (
+        f"saved backup for <b>Tom &amp; &lt;Jerry&gt;</b> -> <code>backups/{saved[0].name}</code>"
+    )
+    assert str(tmp_path) not in client.sent[-1][1]
+
+
+@pytest.mark.asyncio
+async def test_backup_save_cli_shows_full_path(monkeypatch, tmp_path, capsys):
+    from commands import admin
+
+    monkeypatch.setattr(admin, "BACKUPS_DIR", tmp_path / "backups")
+    client = BackupClient({-100777: make_supergroup()})
+    await admin.cmd_backup(make_ctx(client, chat_id=-100777, source="cli"), ["save"])
+    out = capsys.readouterr().out
+    assert "saved backup -> " in out
+    assert str(tmp_path / "backups") in out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_backup_list_telegram_is_html(monkeypatch, tmp_path):
+    from commands import admin
+
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    (backups / "-100777_1700000000.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(admin, "BACKUPS_DIR", backups)
+    client = BackupClient({-100777: make_supergroup()})
+    await admin.cmd_backup(make_ctx(client, chat_id=-100777), ["list"])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == "<b>backups</b> (1)\n\n<code>-100777_1700000000.json</code>"
+
+    before = len(client.sent)
+    await admin.cmd_backup(make_ctx(client, chat_id=-100777, source="cli"), ["list"])
+    assert len(client.sent) == before
+
+
+class AdminClient(SavedClient):
+    def __init__(self, entities=None, error=None):
+        super().__init__(entities)
+        self.admin_error = error
+
+    async def kick_participant(self, entity, user):
+        if self.admin_error is not None:
+            raise self.admin_error
+        self.calls.append(("kick", entity, user))
+
+    async def edit_permissions(self, entity, user=None, **kwargs):
+        if self.admin_error is not None:
+            raise self.admin_error
+        self.calls.append(("edit", entity, user, kwargs))
+
+
+@pytest.mark.asyncio
+async def test_ban_telegram_reply_is_html_and_escaped():
+    from commands.admin import cmd_ban
+
+    group = Channel(id=777, title="Tom & <Jerry>", photo=None, date=None, megagroup=True)
+    target = make_user(42, "Ann__B")
+    client = AdminClient({-100777: group, "@ann": target})
+    await cmd_ban(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+    assert client.calls[0][0] == "edit"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == "banned <b>Ann__B (42)</b> from <b>Tom &amp; &lt;Jerry&gt;</b>"
+
+
+@pytest.mark.asyncio
+async def test_ban_cli_stays_plain(capsys):
+    from commands.admin import cmd_ban
+
+    target = make_user(42, "Ann")
+    client = AdminClient({-100777: make_supergroup(), "@ann": target})
+    await cmd_ban(make_ctx(client, chat_id=-100777, source="cli", user_target=True), ["@ann"])
+    out = capsys.readouterr().out
+    assert "banned Ann (42) from super" in out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_ban_in_private_chat_and_admin_errors():
+    from telethon.errors import ChatAdminRequiredError, UserAdminInvalidError
+
+    from commands.admin import cmd_ban
+
+    bob = User(id=555, first_name="Bob")
+    client = AdminClient({555: bob})
+    with pytest.raises(ValueError, match="only works in groups and channels"):
+        await cmd_ban(make_ctx(client, chat_id=555, user_target=True), [])
+    assert client.calls == []
+
+    target = make_user(42, "Ann")
+    for err, msg in (
+        (ChatAdminRequiredError(request=None), "you need admin rights in this chat"),
+        (UserAdminInvalidError(request=None), "you can't do that to this admin"),
+    ):
+        client = AdminClient({-100777: make_supergroup(), "@ann": target}, error=err)
+        with pytest.raises(ValueError, match=msg):
+            await cmd_ban(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+
+
+class MembersClient(AdminClient):
+    async def __call__(self, request):
+        return SimpleNamespace(participants=[], users=[])
+
+    def __init__(self, entities=None, members=()):
+        super().__init__(entities)
+        self.members = list(members)
+        self.dms = []
+
+    async def iter_participants(self, entity, limit=None):
+        for user in self.members[:limit] if limit else self.members:
+            yield user
+
+    async def send_message(self, chat, text, **kwargs):
+        if not isinstance(chat, (int, str)):
+            self.dms.append((chat.id, text, kwargs))
+            return SimpleNamespace(id=1)
+        return await super().send_message(chat, text, **kwargs)
+
+
+async def _no_pace(*a, **k):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_dmguild_without_confirm_tells_telegram(monkeypatch):
+    from commands import admin
+
+    client = MembersClient({-100777: make_supergroup()}, [make_user(42)])
+    with pytest.raises(ValueError, match="--confirm"):
+        await admin.cmd_dmguild(make_ctx(client, chat_id=-100777), ["hello"])
+    assert client.dms == []
+
+
+@pytest.mark.asyncio
+async def test_dmguild_keeps_message_literal_and_reports(monkeypatch):
+    from commands import admin
+
+    monkeypatch.setattr(admin, "pace", _no_pace)
+    members = [make_user(1, "Me"), make_user(42, "Ann"), make_user(43, "Bot", bot=True)]
+    client = MembersClient({-100777: make_supergroup()}, members)
+    ctx = make_ctx(client, chat_id=-100777, me=make_user(1, "Me"))
+    await admin.cmd_dmguild(ctx, ["--confirm", "hi", "__all__", "[x](http://a)"])
+    assert client.dms == [(42, "hi __all__ [x](http://a)", {"parse_mode": None})]
+    assert client.sent[-1][1] == "dmguild done: sent <b>1</b>, <b>0</b> failed"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+
+@pytest.mark.asyncio
+async def test_dmguild_cli_without_confirm_only_warns(capsys):
+    from commands import admin
+
+    client = MembersClient({-100777: make_supergroup()}, [make_user(42)])
+    await admin.cmd_dmguild(make_ctx(client, chat_id=-100777, source="cli"), ["hello"])
+    assert "--confirm" in capsys.readouterr().out
+    assert client.dms == []
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_fetchmembers_telegram_hides_local_path(monkeypatch, tmp_path):
+    from commands import admin
+
+    monkeypatch.setattr(admin, "EXPORTS_DIR", tmp_path / "exports")
+    members = [make_user(42, "Ann"), make_user(43, "Bob"), make_user(44, "Cy")]
+    client = MembersClient({-100777: make_supergroup()}, members)
+    ctx = make_ctx(client, chat_id=-100777)
+    await admin.cmd_fetchmembers(ctx, ["2"])
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == "exported <b>2</b> members -> <code>exports/members_-1000000000777.json</code>"
+    assert str(tmp_path) not in client.sent[-1][1]
+    for bad in ("0", "abc"):
+        with pytest.raises(ValueError, match="^usage: fetchmembers"):
+            await admin.cmd_fetchmembers(ctx, [bad])
+
+
+@pytest.mark.asyncio
+async def test_fetchmembers_cli_shows_full_path(monkeypatch, tmp_path, capsys):
+    from commands import admin
+
+    monkeypatch.setattr(admin, "EXPORTS_DIR", tmp_path / "exports")
+    client = MembersClient({-100777: make_supergroup()}, [make_user(42, "Ann")])
+    await admin.cmd_fetchmembers(make_ctx(client, chat_id=-100777, source="cli"), [])
+    out = capsys.readouterr().out
+    assert "exported 1 members -> " in out
+    assert str(tmp_path / "exports" / "members_-1000000000777.json") in out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_kick_telegram_reply_is_html_and_escaped():
+    from commands.admin import cmd_kick
+
+    group = Channel(id=777, title="Tom & <Jerry>", photo=None, date=None, megagroup=True)
+    client = AdminClient({-100777: group, "@ann": make_user(42, "Ann__B")})
+    await cmd_kick(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+    assert client.calls[0][0] == "kick"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == "kicked <b>Ann__B (42)</b> from <b>Tom &amp; &lt;Jerry&gt;</b>"
+
+
+@pytest.mark.asyncio
+async def test_kick_private_chat_and_admin_error(capsys):
+    from telethon.errors import ChatAdminRequiredError
+
+    from commands.admin import cmd_kick
+
+    client = AdminClient({555: User(id=555, first_name="Bob")})
+    with pytest.raises(ValueError, match="only works in groups and channels"):
+        await cmd_kick(make_ctx(client, chat_id=555, user_target=True), [])
+    assert client.calls == []
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann")}, error=ChatAdminRequiredError(request=None))
+    with pytest.raises(ValueError, match="you need admin rights in this chat"):
+        await cmd_kick(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann")})
+    await cmd_kick(make_ctx(client, chat_id=-100777, source="cli", user_target=True), ["@ann"])
+    assert "kicked Ann (42) from super" in capsys.readouterr().out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_massban_without_confirm_tells_telegram():
+    from commands import admin
+
+    client = MembersClient({-100777: make_supergroup()}, [make_user(42)])
+    with pytest.raises(ValueError, match="--confirm"):
+        await admin.cmd_massban(make_ctx(client, chat_id=-100777), [])
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_massban_reports_to_telegram_and_refuses_private_chat(monkeypatch):
+    from commands import admin
+
+    monkeypatch.setattr(admin, "pace", _no_pace)
+    members = [make_user(1, "Me"), make_user(42, "Ann"), make_user(43, "Bob")]
+    client = MembersClient({-100777: make_supergroup()}, members)
+    await admin.cmd_massban(make_ctx(client, chat_id=-100777, me=make_user(1, "Me")), ["--confirm"])
+    assert [c[2].id for c in client.calls] == [42, 43]
+    assert client.sent[-1][1] == "massban done: banned <b>2</b>, skipped <b>1</b>, <b>0</b> failed"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    client = MembersClient({555: User(id=555, first_name="Bob")}, [make_user(555, "Bob")])
+    with pytest.raises(ValueError, match="only works in groups and channels"):
+        await admin.cmd_massban(make_ctx(client, chat_id=555), ["--confirm"])
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_masskick_confirm_prompt_and_telegram_summary(monkeypatch):
+    from commands import admin
+
+    monkeypatch.setattr(admin, "pace", _no_pace)
+    me = make_user(1, "Me")
+    members = [me, make_user(42, "Ann"), make_user(43, "Bob")]
+    client = MembersClient({-100777: make_supergroup()}, members)
+    with pytest.raises(ValueError, match="--confirm"):
+        await admin.cmd_masskick(make_ctx(client, chat_id=-100777, me=me), [])
+    assert client.calls == []
+
+    await admin.cmd_masskick(make_ctx(client, chat_id=-100777, me=me), ["--confirm"])
+    assert [(c[0], c[2].id) for c in client.calls] == [("kick", 42), ("kick", 43)]
+    assert client.sent[-1][1] == "masskick done: kicked <b>2</b>, skipped <b>1</b>, <b>0</b> failed"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    client = MembersClient({555: User(id=555, first_name="Bob")}, [make_user(555, "Bob")])
+    with pytest.raises(ValueError, match="only works in groups and channels"):
+        await admin.cmd_masskick(make_ctx(client, chat_id=555), ["--confirm"])
+    assert client.calls == []
+
+
+@pytest.mark.asyncio
+async def test_massunban_confirm_prompt_and_telegram_summary():
+    from commands import admin
+
+    client = MembersClient({-100777: make_supergroup()})
+    with pytest.raises(ValueError, match="--confirm"):
+        await admin.cmd_massunban(make_ctx(client, chat_id=-100777), [])
+
+    await admin.cmd_massunban(make_ctx(client, chat_id=-100777), ["--confirm"])
+    assert client.sent[-1][1] == "massunban done: unbanned <b>0</b>, <b>0</b> failed"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    client = MembersClient({555: User(id=555, first_name="Bob")})
+    with pytest.raises(ValueError, match="only works in groups and channels"):
+        await admin.cmd_massunban(make_ctx(client, chat_id=555), ["--confirm"])
+
+
+@pytest.mark.asyncio
+async def test_mute_telegram_reply_and_private_chat(capsys):
+    from telethon.errors import RightForbiddenError
+
+    from commands.admin import cmd_mute
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann__B")})
+    await cmd_mute(make_ctx(client, chat_id=-100777, user_target=True), ["@ann", "5m"])
+    assert client.calls[0][3]["send_messages"] is False
+    assert "until_date" in client.calls[0][3]
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == "muted <b>Ann__B (42)</b> for <b>5m</b>"
+
+    await cmd_mute(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+    assert client.sent[-1][1] == "muted <b>Ann__B (42)</b>"
+
+    client = AdminClient({555: User(id=555, first_name="Bob")})
+    with pytest.raises(ValueError, match="only works in groups and channels"):
+        await cmd_mute(make_ctx(client, chat_id=555, user_target=True), [])
+    assert client.calls == []
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann")}, error=RightForbiddenError(request=None))
+    with pytest.raises(ValueError, match="your admin rights don't allow that"):
+        await cmd_mute(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann")})
+    await cmd_mute(make_ctx(client, chat_id=-100777, source="cli", user_target=True), ["@ann"])
+    assert "muted Ann (42)" in capsys.readouterr().out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_nuke_without_confirm_tells_telegram(monkeypatch, capsys):
+    from commands import admin
+
+    monkeypatch.setattr(admin, "pace", _no_pace)
+    me = make_user(1, "Me")
+    client = MembersClient({-100777: make_supergroup(), -1000000000777: make_supergroup()}, [me, make_user(42, "Ann")])
+    with pytest.raises(ValueError, match="--confirm"):
+        await admin.cmd_nuke(make_ctx(client, chat_id=-100777, me=me), [])
+    assert client.calls == []
+
+    await admin.cmd_nuke(make_ctx(client, chat_id=-100777, source="cli", me=me), [])
+    assert "--confirm" in capsys.readouterr().out
+    assert client.calls == []
+
+    await admin.cmd_nuke(make_ctx(client, chat_id=-100777, me=me), ["--confirm"])
+    assert [(c[0], c[2].id) for c in client.calls] == [("edit", 42)]
+    assert client.sent[-1][1] == "massban done: banned <b>1</b>, skipped <b>1</b>, <b>0</b> failed"
+
+
+class PinClient(AdminClient):
+    def __init__(self, entities=None, messages=(), error=None):
+        super().__init__(entities, error)
+        self.messages = set(messages)
+
+    async def get_messages(self, entity, ids=None):
+        return SimpleNamespace(id=ids) if ids in self.messages else None
+
+    async def pin_message(self, entity, message, notify=False):
+        if self.admin_error is not None:
+            raise self.admin_error
+        self.calls.append(("pin", message.id))
+
+    async def unpin_message(self, entity, message):
+        if self.admin_error is not None:
+            raise self.admin_error
+        self.calls.append(("unpin", entity, message))
+
+
+@pytest.mark.asyncio
+async def test_pin_reply_and_ids():
+    from telethon.errors import ChatAdminRequiredError
+
+    from commands.admin import cmd_pin
+
+    client = PinClient({-100777: make_supergroup()}, messages=[12])
+    ctx = make_ctx(client, chat_id=-100777, reply=SimpleNamespace(id=7))
+    await cmd_pin(ctx, [])
+    assert client.calls == [("pin", 7)]
+    assert client.sent[-1][1] == "pinned message <code>7</code>"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await cmd_pin(make_ctx(client, chat_id=-100777), ["12"])
+    assert client.calls[-1] == ("pin", 12)
+
+    with pytest.raises(ValueError, match="^no message with id 99$"):
+        await cmd_pin(make_ctx(client, chat_id=-100777), ["99"])
+    with pytest.raises(ValueError, match="message id"):
+        await cmd_pin(make_ctx(client, chat_id=-100777, reply=SimpleNamespace(id=7)), ["abc"])
+    with pytest.raises(ValueError, match="message id"):
+        await cmd_pin(make_ctx(client, chat_id=-100777), ["0"])
+    assert client.calls == [("pin", 7), ("pin", 12)]
+
+    client = PinClient({-100777: make_supergroup()}, messages=[12], error=ChatAdminRequiredError(request=None))
+    with pytest.raises(ValueError, match="you need admin rights in this chat"):
+        await cmd_pin(make_ctx(client, chat_id=-100777), ["12"])
+
+
+@pytest.mark.asyncio
+async def test_unban_telegram_reply_and_errors(capsys):
+    from telethon.errors import ChatAdminRequiredError
+
+    from commands.admin import cmd_unban
+
+    group = Channel(id=777, title="Tom & <Jerry>", photo=None, date=None, megagroup=True)
+    client = AdminClient({-100777: group, "@ann": make_user(42, "Ann__B")})
+    await cmd_unban(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+    assert client.calls[0][0] == "edit"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == "unbanned <b>Ann__B (42)</b> in <b>Tom &amp; &lt;Jerry&gt;</b>"
+
+    client = AdminClient({555: User(id=555, first_name="Bob")})
+    with pytest.raises(ValueError, match="only works in groups and channels"):
+        await cmd_unban(make_ctx(client, chat_id=555, user_target=True), [])
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann")}, error=ChatAdminRequiredError(request=None))
+    with pytest.raises(ValueError, match="you need admin rights in this chat"):
+        await cmd_unban(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann")})
+    await cmd_unban(make_ctx(client, chat_id=-100777, source="cli", user_target=True), ["@ann"])
+    assert "unbanned Ann (42) in super" in capsys.readouterr().out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_unmute_telegram_reply_and_errors(capsys):
+    from telethon.errors import UserAdminInvalidError
+
+    from commands.admin import cmd_unmute
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann__B")})
+    await cmd_unmute(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+    assert client.calls[0][3] == {"send_messages": True}
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+    assert client.sent[-1][1] == "unmuted <b>Ann__B (42)</b>"
+
+    client = AdminClient({555: User(id=555, first_name="Bob")})
+    with pytest.raises(ValueError, match="only works in groups and channels"):
+        await cmd_unmute(make_ctx(client, chat_id=555, user_target=True), [])
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann")}, error=UserAdminInvalidError(request=None))
+    with pytest.raises(ValueError, match="you can't do that to this admin"):
+        await cmd_unmute(make_ctx(client, chat_id=-100777, user_target=True), ["@ann"])
+
+    client = AdminClient({-100777: make_supergroup(), "@ann": make_user(42, "Ann")})
+    await cmd_unmute(make_ctx(client, chat_id=-100777, source="cli", user_target=True), ["@ann"])
+    assert "unmuted Ann (42)" in capsys.readouterr().out
+    assert client.sent == []
+
+
+@pytest.mark.asyncio
+async def test_unpin_rejects_zero_and_reports_to_telegram(capsys):
+    from telethon.errors import ChatAdminRequiredError
+
+    from commands.admin import cmd_unpin
+
+    client = PinClient({-100777: make_supergroup()})
+    ctx = make_ctx(client, chat_id=-100777, reply=SimpleNamespace(id=7))
+    for bad in ("0", "abc"):
+        with pytest.raises(ValueError, match="message id"):
+            await cmd_unpin(ctx, [bad])
+    assert client.calls == []
+
+    await cmd_unpin(ctx, [])
+    assert [c[2] for c in client.calls] == [7]
+    assert client.sent[-1][1] == "unpinned message <code>7</code>"
+    assert client.sent_kwargs[-1]["parse_mode"] == "html"
+
+    await cmd_unpin(make_ctx(client, chat_id=-100777), ["all"])
+    assert client.calls[-1][2] is None
+    assert client.sent[-1][1] == "<b>unpinned all</b> pinned messages"
+
+    await cmd_unpin(make_ctx(client, chat_id=-100777, source="cli"), ["12"])
+    assert "unpinned message 12" in capsys.readouterr().out
+    assert len(client.sent) == 2
+
+    client = PinClient({-100777: make_supergroup()}, error=ChatAdminRequiredError(request=None))
+    with pytest.raises(ValueError, match="you need admin rights in this chat"):
+        await cmd_unpin(make_ctx(client, chat_id=-100777), ["12"])

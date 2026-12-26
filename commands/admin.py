@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import json
 import time
 from datetime import datetime, timedelta, timezone
@@ -44,32 +45,92 @@ def _is_basic_group(entity) -> bool:
     return entity_kind(entity) == "group"
 
 
+def _check_group(entity) -> None:
+    if entity_kind(entity) in ("user", "bot"):
+        raise ValueError("this only works in groups and channels")
+
+
+def _admin_error(exc: Exception) -> str | None:
+    from telethon.errors import (
+        ChatAdminRequiredError,
+        MessageIdInvalidError,
+        RightForbiddenError,
+        UserAdminInvalidError,
+    )
+
+    if isinstance(exc, ChatAdminRequiredError):
+        return "you need admin rights in this chat"
+    if isinstance(exc, UserAdminInvalidError):
+        return "you can't do that to this admin"
+    if isinstance(exc, RightForbiddenError):
+        return "your admin rights don't allow that"
+    if isinstance(exc, MessageIdInvalidError):
+        return "no message with that id"
+    return None
+
+
+async def _admin_call(fn, *args, **kwargs):
+    try:
+        return await call_with_flood_wait(fn, *args, **kwargs)
+    except Exception as exc:
+        msg = _admin_error(exc)
+        if msg is None:
+            raise
+        raise ValueError(msg) from exc
+
+
+async def _report(ctx: Ctx, plain: str, rich: str) -> None:
+    success(plain)
+    if ctx.source != "cli":
+        await ctx.out(rich, parse_mode="html")
+
+
 async def cmd_kick(ctx: Ctx, args: list[str]) -> None:
     entity, user, _ = await _chat_and_user(ctx, args)
-    await call_with_flood_wait(ctx.client.kick_participant, entity, user)
-    success(f"kicked {user_label(user)} from {display_name(entity)}")
+    _check_group(entity)
+    await _admin_call(ctx.client.kick_participant, entity, user)
+    e = html.escape
+    await _report(
+        ctx,
+        f"kicked {user_label(user)} from {display_name(entity)}",
+        f"kicked <b>{e(user_label(user))}</b> from <b>{e(display_name(entity))}</b>",
+    )
 
 
 async def cmd_ban(ctx: Ctx, args: list[str]) -> None:
     entity, user, _ = await _chat_and_user(ctx, args)
+    _check_group(entity)
+    e = html.escape
+    who = f"<b>{e(user_label(user))}</b> from <b>{e(display_name(entity))}</b>"
     if _is_basic_group(entity):
-        await call_with_flood_wait(ctx.client.kick_participant, entity, user)
-        success(f"kicked {user_label(user)} from {display_name(entity)} (basic groups can't ban)")
+        await _admin_call(ctx.client.kick_participant, entity, user)
+        await _report(
+            ctx,
+            f"kicked {user_label(user)} from {display_name(entity)} (basic groups can't ban)",
+            f"kicked {who} (basic groups can't ban)",
+        )
         return
-    await call_with_flood_wait(ctx.client.edit_permissions, entity, user, view_messages=False)
-    success(f"banned {user_label(user)} from {display_name(entity)}")
+    await _admin_call(ctx.client.edit_permissions, entity, user, view_messages=False)
+    await _report(ctx, f"banned {user_label(user)} from {display_name(entity)}", f"banned {who}")
 
 
 async def cmd_unban(ctx: Ctx, args: list[str]) -> None:
     entity, user, _ = await _chat_and_user(ctx, args)
+    _check_group(entity)
     if _is_basic_group(entity):
         raise ValueError(NO_RESTRICT_IN_GROUP)
-    await call_with_flood_wait(ctx.client.edit_permissions, entity, user)
-    success(f"unbanned {user_label(user)} in {display_name(entity)}")
+    await _admin_call(ctx.client.edit_permissions, entity, user)
+    e = html.escape
+    await _report(
+        ctx,
+        f"unbanned {user_label(user)} in {display_name(entity)}",
+        f"unbanned <b>{e(user_label(user))}</b> in <b>{e(display_name(entity))}</b>",
+    )
 
 
 async def cmd_mute(ctx: Ctx, args: list[str]) -> None:
     entity, user, rest = await _chat_and_user(ctx, args)
+    _check_group(entity)
     if _is_basic_group(entity):
         raise ValueError(NO_RESTRICT_IN_GROUP)
     until = None
@@ -81,55 +142,66 @@ async def cmd_mute(ctx: Ctx, args: list[str]) -> None:
     kwargs = {"send_messages": False}
     if until is not None:
         kwargs["until_date"] = until
-    await call_with_flood_wait(ctx.client.edit_permissions, entity, user, **kwargs)
-    success(f"muted {user_label(user)}" + (f" until {until.isoformat()}" if until else ""))
+    await _admin_call(ctx.client.edit_permissions, entity, user, **kwargs)
+    plain = f"muted {user_label(user)}" + (f" until {until.isoformat()}" if until else "")
+    rich = f"muted <b>{html.escape(user_label(user))}</b>" + (f" for <b>{html.escape(rest[0])}</b>" if until else "")
+    await _report(ctx, plain, rich)
 
 
 async def cmd_unmute(ctx: Ctx, args: list[str]) -> None:
     entity, user, _ = await _chat_and_user(ctx, args)
+    _check_group(entity)
     if _is_basic_group(entity):
         raise ValueError(NO_RESTRICT_IN_GROUP)
-    await call_with_flood_wait(ctx.client.edit_permissions, entity, user, send_messages=True)
-    success(f"unmuted {user_label(user)}")
+    await _admin_call(ctx.client.edit_permissions, entity, user, send_messages=True)
+    await _report(ctx, f"unmuted {user_label(user)}", f"unmuted <b>{html.escape(user_label(user))}</b>")
 
 
 async def cmd_pin(ctx: Ctx, args: list[str]) -> None:
     chat_ref, rest = ctx.take_chat(args)
     entity = await ctx.resolve_chat(chat_ref)
     msg = None
-    if rest and rest[0].isdigit():
-        got = await ctx.client.get_messages(entity, ids=int(rest[0]))
-        msg = got
+    if rest:
+        if not rest[0].isdigit() or int(rest[0]) < 1:
+            raise ValueError("reply to a message or pass a message id")
+        msg = await ctx.client.get_messages(entity, ids=int(rest[0]))
+        if msg is None:
+            raise ValueError(f"no message with id {int(rest[0])}")
     else:
         msg = await ctx.reply_message()
     if msg is None:
         raise ValueError("reply to a message or pass a message id")
-    await call_with_flood_wait(ctx.client.pin_message, entity, msg, notify=False)
-    success(f"pinned message {msg.id}")
+    await _admin_call(ctx.client.pin_message, entity, msg, notify=False)
+    await _report(ctx, f"pinned message {msg.id}", f"pinned message <code>{msg.id}</code>")
 
 
 async def cmd_unpin(ctx: Ctx, args: list[str]) -> None:
     chat_ref, rest = ctx.take_chat(args)
     entity = await ctx.resolve_chat(chat_ref)
     if rest and rest[0].lower() == "all":
-        await call_with_flood_wait(ctx.client.unpin_message, entity, None)
-        success("unpinned all")
+        await _admin_call(ctx.client.unpin_message, entity, None)
+        await _report(ctx, "unpinned all", "<b>unpinned all</b> pinned messages")
         return
-    msg_id = int(rest[0]) if rest and rest[0].isdigit() else None
-    if msg_id is None:
+    if rest:
+        if not rest[0].isdigit() or int(rest[0]) < 1:
+            raise ValueError("reply to a message or pass a message id (or `unpin all`)")
+        msg_id = int(rest[0])
+    else:
         replied = await ctx.reply_message()
         msg_id = replied.id if replied else None
     if msg_id is None:
         raise ValueError("reply to a message or pass a message id (or `unpin all`)")
-    await call_with_flood_wait(ctx.client.unpin_message, entity, msg_id)
-    success(f"unpinned message {msg_id}")
+    await _admin_call(ctx.client.unpin_message, entity, msg_id)
+    await _report(ctx, f"unpinned message {msg_id}", f"unpinned message <code>{msg_id}</code>")
 
 
 async def cmd_fetchmembers(ctx: Ctx, args: list[str]) -> None:
     chat_ref, rest = ctx.take_chat(args)
     entity = await ctx.resolve_chat(chat_ref)
     limit = None
-    if rest and rest[0].isdigit():
+    if rest:
+        if not rest[0].isdigit() or int(rest[0]) < 1:
+            raise ValueError("usage: fetchmembers [chat_id] [limit]")
         limit = int(rest[0])
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     cid = peer_id_of(entity)
@@ -150,6 +222,11 @@ async def cmd_fetchmembers(ctx: Ctx, args: list[str]) -> None:
     path = EXPORTS_DIR / f"members_{cid}.json"
     path.write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")
     success(f"exported {len(rows)} members -> {path}")
+    if ctx.source != "cli":
+        await ctx.out(
+            f"exported <b>{len(rows)}</b> members -> <code>exports/{html.escape(path.name)}</code>",
+            parse_mode="html",
+        )
 
 
 async def cmd_backup(ctx: Ctx, args: list[str]) -> None:
@@ -162,7 +239,12 @@ async def cmd_backup(ctx: Ctx, args: list[str]) -> None:
         if not files:
             await ctx.out("(no backups)")
             return
-        await ctx.out("\n".join(f.name for f in files))
+        if ctx.source == "cli":
+            await ctx.out("\n".join(f.name for f in files))
+            return
+        lines = [f"<b>backups</b> ({len(files)})", ""]
+        lines += [f"<code>{html.escape(f.name)}</code>" for f in files]
+        await ctx.out("\n".join(lines), parse_mode="html")
         return
     if sub != "save":
         raise ValueError("usage: backup save [chat_id]  |  backup list")
@@ -194,6 +276,11 @@ async def cmd_backup(ctx: Ctx, args: list[str]) -> None:
     path = BACKUPS_DIR / f"{peer_id_of(entity)}_{int(time.time())}.json"
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     success(f"saved backup -> {path}")
+    if ctx.source != "cli":
+        await ctx.out(
+            f"saved backup for <b>{html.escape(display_name(entity))}</b> -> <code>backups/{html.escape(path.name)}</code>",
+            parse_mode="html",
+        )
 
 
 async def _iter_banned(client, entity):
@@ -227,7 +314,10 @@ async def cmd_massunban(ctx: Ctx, args: list[str]) -> None:
     rest, ok = _need_confirm(rest, "this will unban EVERYONE in the chat. re-run with --confirm to proceed")
     entity = await ctx.resolve_chat(chat_ref)
     if not ok:
+        if ctx.source != "cli":
+            raise ValueError("this will unban EVERYONE in the chat. re-run with --confirm to proceed")
         return
+    _check_group(entity)
     if _is_basic_group(entity):
         raise ValueError(NO_RESTRICT_IN_GROUP)
     unbanned = 0
@@ -243,6 +333,8 @@ async def cmd_massunban(ctx: Ctx, args: list[str]) -> None:
             failed += 1
         await pace(1.2)
     info(f"unbanned {unbanned}, {failed} failed")
+    if ctx.source != "cli":
+        await ctx.out(f"massunban done: unbanned <b>{unbanned}</b>, <b>{failed}</b> failed", parse_mode="html")
 
 
 async def cmd_massban(ctx: Ctx, args: list[str]) -> None:
@@ -250,7 +342,10 @@ async def cmd_massban(ctx: Ctx, args: list[str]) -> None:
     rest, ok = _need_confirm(rest, "this will ban ALL members of the chat. re-run with --confirm")
     entity = await ctx.resolve_chat(chat_ref)
     if not ok:
+        if ctx.source != "cli":
+            raise ValueError("this will ban ALL members of the chat. re-run with --confirm")
         return
+    _check_group(entity)
     basic = _is_basic_group(entity)
     if basic:
         warn("basic group, kicking members instead of banning")
@@ -276,7 +371,13 @@ async def cmd_massban(ctx: Ctx, args: list[str]) -> None:
                 break
             failed += 1
         await pace(1.2)
-    info(f"{'kicked' if basic else 'banned'} {banned}, skipped {skipped}, {failed} failed")
+    verb = "kicked" if basic else "banned"
+    info(f"{verb} {banned}, skipped {skipped}, {failed} failed")
+    if ctx.source != "cli":
+        await ctx.out(
+            f"massban done: {verb} <b>{banned}</b>, skipped <b>{skipped}</b>, <b>{failed}</b> failed",
+            parse_mode="html",
+        )
 
 
 async def cmd_masskick(ctx: Ctx, args: list[str]) -> None:
@@ -284,13 +385,16 @@ async def cmd_masskick(ctx: Ctx, args: list[str]) -> None:
     rest, ok = _need_confirm(rest, "this will kick ALL members of the chat. re-run with --confirm")
     entity = await ctx.resolve_chat(chat_ref)
     if not ok:
+        if ctx.source != "cli":
+            raise ValueError("this will kick ALL members of the chat. re-run with --confirm")
         return
+    _check_group(entity)
     me_id = ctx.me_id
     kicked = 0
     skipped = 0
     failed = 0
     async for user in ctx.client.iter_participants(entity):
-        if user.id == me_id:
+        if user.id == me_id or getattr(user, "is_self", False):
             skipped += 1
             continue
         try:
@@ -305,13 +409,21 @@ async def cmd_masskick(ctx: Ctx, args: list[str]) -> None:
             failed += 1
         await pace(1.0)
     info(f"kicked {kicked}, skipped {skipped}, {failed} failed")
+    if ctx.source != "cli":
+        await ctx.out(
+            f"masskick done: kicked <b>{kicked}</b>, skipped <b>{skipped}</b>, <b>{failed}</b> failed",
+            parse_mode="html",
+        )
 
 
 async def cmd_dmguild(ctx: Ctx, args: list[str]) -> None:
     chat_ref, rest = ctx.take_chat(args)
     rest, confirmed = strip_confirm(rest)
     if not confirmed:
-        warn("this will DM every member of the chat. re-run with --confirm <message>")
+        warning = "this will DM every member of the chat. re-run with --confirm <message>"
+        if ctx.source != "cli":
+            raise ValueError(warning)
+        warn(warning)
         return
     if not rest:
         raise ValueError("usage: dmguild [chat_id] --confirm <message...>")
@@ -324,7 +436,7 @@ async def cmd_dmguild(ctx: Ctx, args: list[str]) -> None:
         if user.bot or user.id == me_id:
             continue
         try:
-            await call_with_flood_wait(ctx.client.send_message, user, body)
+            await call_with_flood_wait(ctx.client.send_message, user, body, parse_mode=None)
             sent += 1
             if sent % 10 == 0:
                 info(f"  ... {sent} sent")
@@ -335,6 +447,8 @@ async def cmd_dmguild(ctx: Ctx, args: list[str]) -> None:
             failed += 1
         await pace(3.0)
     info(f"sent {sent}, {failed} failed")
+    if ctx.source != "cli":
+        await ctx.out(f"dmguild done: sent <b>{sent}</b>, <b>{failed}</b> failed", parse_mode="html")
 
 
 async def cmd_nuke(ctx: Ctx, args: list[str]) -> None:
@@ -345,6 +459,8 @@ async def cmd_nuke(ctx: Ctx, args: list[str]) -> None:
     )
     entity = await ctx.resolve_chat(chat_ref)
     if not ok:
+        if ctx.source != "cli":
+            raise ValueError("this will ban all members (except you) in the chat. re-run with --confirm")
         return
     if _is_basic_group(entity):
         raise ValueError(NO_RESTRICT_IN_GROUP)
