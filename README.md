@@ -1,6 +1,6 @@
 # rhino-tg-selfbot
 
-CLI and chat-prefix Telegram userbot built on [Telethon](https://docs.telethon.dev/). Run commands from the terminal or in any chat with `$`.
+CLI and chat-prefix Telegram userbot for Windows and Linux, built on [Telethon](https://docs.telethon.dev/). Run commands from the terminal or in any chat with `$`.
 
 ## install
 
