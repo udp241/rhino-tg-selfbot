@@ -1,4 +1,3 @@
-# --- Project-specific ---
 # config.json holds api_id / api_hash. NEVER commit it.
 config.json
 
@@ -23,7 +22,6 @@ archives/
 backups/
 exports/
 
-# --- Python ---
 __pycache__/
 *.py[cod]
 *.pyc
@@ -75,7 +73,6 @@ coverage.xml
 .ruff_cache/
 .pytype/
 
-# --- Editors / IDEs ---
 .vscode/
 .idea/
 *.swp
@@ -84,7 +81,6 @@ coverage.xml
 .DS_Store
 Thumbs.db
 
-# --- OS / misc ---
 *.tmp
 *.bak
 *.orig
